@@ -43,6 +43,8 @@ def test_identity_checked_before_finalization(monkeypatch, source_id, target_id,
             return json.dumps(ATTRS)
         if args[:2] == ["image", "inspect"]:
             return IMAGE if server == SOURCE else actual_id or ""
+        if args[0] == "ps":
+            return ""
         if args[0] == "tag":
             return ""
         raise AssertionError(f"Unexpected command: {args[0]}")

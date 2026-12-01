@@ -507,6 +507,13 @@ def create_migration_resource(
                         update_progress('failed', 0, f'Error extracting container configuration: {safe_error}')
                         return {'error': f'Failed to get container from source server: {safe_error}'}, 500
     
+                # Legacy migration has no transactional rollback for existing
+                # containers or their mount data. Refuse replacement before export.
+                conflict = self._migration_target_conflict(target_server, container_name)
+                if conflict:
+                    update_progress('failed', 0, conflict)
+                    return {'error': conflict}, 409
+
                 if container_config and container_config.get('skipped_bind_mounts'):
                     skipped = container_config['skipped_bind_mounts']
                     app.logger.warning(
@@ -734,44 +741,18 @@ def create_migration_resource(
                         image_id, target_engine, check_cancel, update_progress, operation_context,
                     )
 
-                # Step 4: Check if container exists on target and remove it if needed
+                # Step 4: Recheck before any irreversible target-side changes.
                 update_progress('preparing', 80, 'Preparing target server...')
                 check_cancel()
+                conflict = self._migration_target_conflict(target_server, container_name)
+                if conflict:
+                    update_progress('failed', 0, conflict)
+                    return {'error': conflict}, 409
 
-                # Replacing an existing target container and copying mount data
-                # are irreversible target-side changes.  Cross the atomic
-                # cancellation boundary before the first such change so a
-                # completed DELETE can never be reported after target state
-                # has already been committed.
+                # Mount transfer and container creation cannot be rolled back atomically.
                 if operation_context is not None:
                     operation_context.begin_finalization()
-                
-                app.logger.info(f"Checking if container exists on target server...")
-                try:
-                    # Check if container exists
-                    check_output = execute_docker_command_via_ssh(
-                        target_server,
-                        f"ps -a --filter name={container_name} --format '{{{{.Names}}}}'"
-                    )
-                    if container_name in check_output:
-                        app.logger.info(f"Container {container_name} exists on target, removing it...")
-                    # Stop and remove existing container
-                    execute_docker_command_via_ssh(
-                        target_server,
-                        f"stop {container_name}",
-                        check_exit_status=False
-                    )
-                    execute_docker_command_via_ssh(
-                        target_server,
-                        f"rm -f {container_name}",
-                        check_exit_status=False
-                    )
-                except Exception as e:
-                    app.logger.warning(
-                        "Failed to check/remove existing container: %s",
-                        _safe_error_message(e),
-                    )
-    
+
                 # Step 4.5: Migrate mounted data (bind mounts + named volumes) when requested
                 migration_summary = {
                     'migrated': [],
@@ -1169,6 +1150,11 @@ def create_migration_resource(
                         None if target_server_id == 'local' else target_server, image_id
                     )
 
+                    conflict = self._migration_target_conflict(target_server, container_name)
+                    if conflict:
+                        update_progress('failed', 0, conflict)
+                        return {'error': conflict}, 409
+
                     # Execute on target server
                     if target_server_id == 'local':
                         # Local server: execute Docker argv directly; never invoke a shell.
@@ -1557,6 +1543,19 @@ def create_migration_resource(
         def _open_ssh_client_for_transfer(self, server_config):
             """Open a strictly verified SSH client for SFTP transfers."""
             return open_ssh_client_for_transfer(server_config)
+
+        def _migration_target_conflict(self, target, name):
+            """Fail closed if the target name is already occupied."""
+            names = execute_docker_command_via_ssh(target, "ps -a --format '{{.Names}}'")
+            if not isinstance(names, str):
+                raise RuntimeError("Could not list containers on the target Docker engine.")
+            if name in {line.strip() for line in names.splitlines()}:
+                return (
+                    "A container with this name already exists on the target. "
+                    "Automatic replacement is disabled because mount data and container state "
+                    "cannot be rolled back safely. Use a separate target or plan a manual migration."
+                )
+            return None
 
         def _verify_image_identity(self, server_config, expected_id, reference=None):
             expected_id = _require_image_id(expected_id)
