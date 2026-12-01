@@ -2017,7 +2017,11 @@ def create_migration_resource(
                     chain.append(target)
                     target = links[target]
                 target = roots.get(target, target)
-                if target not in entries or entries[target][0] != "file":
+                # POSIX hardlinks can reference non-directory inodes, including
+                # symlinks themselves. Preserve the underlying type and metadata.
+                if target not in entries or entries[target][0] not in (
+                    "file", "symlink", "fifo", "char", "block"
+                ):
                     raise RuntimeError("Invalid mount archive hardlink target.")
                 for item in chain:
                     roots[item] = target

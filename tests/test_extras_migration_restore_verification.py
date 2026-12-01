@@ -180,3 +180,67 @@ def test_remote_volume_readback_uses_readonly_and_checksum(resource, tmp_path):
         instance._verify_restored_mount(target, "volume", "copied-volume", None, expected, Mock())
     assert instance._cleanup_remote_archive.call_count == 2
     assert not local_paths[-1].parent.exists()
+
+
+@pytest.mark.parametrize("kind,value,mode", [
+    ("symlink", "relative-target", 0o777),
+    ("fifo", "", 0o600),
+])
+def test_nonregular_hardlink_groups_preserve_type_and_metadata(resource, tmp_path, kind, value, mode):
+    instance, *_ = resource
+    first = write_archive(tmp_path / "first", [
+        ("a", kind, value, mode, 1000, 1000),
+        ("b", "hardlink", "a", mode, 1000, 1000),
+    ])
+    reversed_order = write_archive(tmp_path / "reversed", [
+        ("b", kind, value, mode, 1000, 1000),
+        ("a", "hardlink", "b", mode, 1000, 1000),
+    ])
+    separate = write_archive(tmp_path / "separate", [
+        ("a", kind, value, mode, 1000, 1000),
+        ("b", kind, value, mode, 1000, 1000),
+    ])
+    expected = manifest(instance, first)
+    assert expected == manifest(instance, reversed_order)
+    assert expected != manifest(instance, separate)
+    assert expected["a"] == expected["b"]
+    assert expected["a"][0] == kind
+    assert expected["a"][1] == (mode, 1000, 1000)
+    if kind == "symlink":
+        assert expected["a"][2] == value
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="GNU TAR and POSIX hardlinked symlinks")
+def test_real_tar_hardlinked_symlink_roundtrip(resource, tmp_path):
+    instance, *_ = resource
+    root = tmp_path / "source"
+    root.mkdir()
+    (root / "a").symlink_to("missing-target")
+    os.link(root / "a", root / "b", follow_symlinks=False)
+    assert (root / "a").lstat().st_ino == (root / "b").lstat().st_ino
+    first, reversed_order = tmp_path / "first.tar", tmp_path / "reverse.tar"
+    subprocess.run(["tar", "-cpf", str(first), "-C", str(root), "a", "b"], check=True)
+    subprocess.run(["tar", "-cpf", str(reversed_order), "-C", str(root), "b", "a"], check=True)
+    with tarfile.open(first) as archive:
+        assert archive.getmember("a").issym()
+        assert archive.getmember("b").islnk()
+    expected = manifest(instance, first)
+    assert expected == manifest(instance, reversed_order)
+    restored = tmp_path / "restored"
+    restored.mkdir()
+    subprocess.run(["tar", "-xpf", str(first), "-C", str(restored)], check=True)
+    readback = tmp_path / "readback.tar"
+    subprocess.run(["tar", "-cpf", str(readback), "-C", str(restored), "b", "a"], check=True)
+    assert expected == manifest(instance, readback)
+    assert (restored / "a").is_symlink() and (restored / "b").is_symlink()
+    assert (restored / "a").lstat().st_ino == (restored / "b").lstat().st_ino
+
+
+def test_directory_hardlink_still_rejected(resource, tmp_path):
+    instance, *_ = resource
+    path = write_archive(tmp_path / "invalid", [
+        ("a", "dir", "", 0o755, 1000, 1000),
+        ("b", "hardlink", "a", 0o755, 1000, 1000),
+    ])
+    with pytest.raises(RuntimeError, match="Invalid mount archive hardlink target"):
+        manifest(instance, path)
