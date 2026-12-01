@@ -26,9 +26,12 @@ def test_require_full_image_id(value):
         migration._require_image_id(value)
 
 
-@pytest.mark.parametrize("source_id,target_id", [("local", "target"), ("source", "local"), ("source", "target")])
-@pytest.mark.parametrize("actual_id", [IMAGE, OTHER, "", None])
-def test_identity_checked_before_finalization(monkeypatch, source_id, target_id, actual_id):
+@pytest.mark.parametrize("source_id,target_id,actual_id,corrupt_archive", [
+    (source, target, actual, False)
+    for source, target in [("local", "target"), ("source", "local"), ("source", "target")]
+    for actual in [IMAGE, OTHER, "", None]
+] + [("source", "local", IMAGE, True)])
+def test_identity_checked_before_finalization(monkeypatch, source_id, target_id, actual_id, corrupt_archive):
     image = Mock(id=IMAGE, tags=["mutable:latest"])
     container = Mock(attrs=ATTRS)
     images = Mock()
@@ -58,9 +61,14 @@ def test_identity_checked_before_finalization(monkeypatch, source_id, target_id,
     )()
     resource._extract_container_config = Mock(return_value={})
     resource._extract_container_config_from_inspect = Mock(return_value={})
-    resource._export_remote_image = Mock()
+    resource._export_remote_image = Mock(return_value="a" * 64)
+    resource._archive_sha256 = Mock(return_value=("b" if corrupt_archive else "a") * 64)
     resource._load_remote_image = Mock()
-    subprocess_run = Mock(return_value=SimpleNamespace(returncode=0, stdout="", stderr=""))
+    def fake_run(args, **kwargs):
+        if args[:2] == ["docker", "save"]:
+            Path(args[args.index("-o") + 1]).write_bytes(b"image")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+    subprocess_run = Mock(side_effect=fake_run)
     monkeypatch.setattr(migration.subprocess, "run", subprocess_run)
     context = Mock()
     context.cancelled.return_value = False
@@ -70,7 +78,13 @@ def test_identity_checked_before_finalization(monkeypatch, source_id, target_id,
         operation_context=context,
     )
     assert status == 500
-    if actual_id == IMAGE:
+    if corrupt_archive:
+        context.begin_finalization.assert_not_called()
+        subprocess_run.assert_not_called()
+        assert "SHA-256 mismatch before load" in result["error"]
+        local_archive = resource._export_remote_image.call_args.args[2]
+        assert not Path(local_archive).exists()
+    elif actual_id == IMAGE:
         context.begin_finalization.assert_called_once()
         assert "test finalization boundary" in result["error"]
     else:

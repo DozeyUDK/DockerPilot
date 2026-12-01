@@ -100,7 +100,7 @@ def test_malformed_remote_checksum_fails_closed(migration, bad):
     resource, _, shell, command, _ = migration
     command.side_effect = None
     command.return_value = bad
-    with pytest.raises(RuntimeError, match="Invalid remote mount archive SHA-256"):
+    with pytest.raises(RuntimeError, match="Invalid remote archive SHA-256"):
         run(resource)
     resource._download_file_from_server.assert_not_called()
     assert shell.call_count == 1
@@ -134,8 +134,8 @@ def test_local_sha256_streaming_and_cancellation(migration, tmp_path):
     data = b"x" * (2 * 1024 * 1024 + 1)
     path.write_bytes(data)
     cancel = Mock()
-    assert resource._mount_archive_sha256(None, str(path), cancel) == hashlib.sha256(data).hexdigest()
+    assert resource._archive_sha256(None, str(path), cancel) == hashlib.sha256(data).hexdigest()
     assert cancel.call_count >= 4
     cancel.side_effect = RuntimeError("cancelled")
     with pytest.raises(RuntimeError, match="cancelled"):
-        resource._mount_archive_sha256(None, str(path), cancel)
+        resource._archive_sha256(None, str(path), cancel)
