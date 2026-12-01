@@ -115,9 +115,10 @@ def test_inspect_failure_and_cancel(ready):
 
 
 @pytest.mark.parametrize("target_id", ["local", "target"])
-@pytest.mark.parametrize("outcome", ["ready", "not_ready", "stop_failure", "keep_source", "preflight_ports", "preflight_arch", "preflight_error", "source_running", "source_restarted", "source_changed_after_copy", "source_stopped", "source_shared_writer", "source_writer_after_copy", "source_bind_changed", "journal_write_failed", "journal_success"])
+@pytest.mark.parametrize("outcome", ["ready", "not_ready", "stop_failure", "keep_source", "preflight_ports", "preflight_arch", "preflight_error", "source_running", "source_restarted", "source_changed_after_copy", "source_stopped", "source_shared_writer", "source_writer_after_copy", "source_bind_changed", "journal_write_failed", "journal_success", "journal_engine_changed", "journal_engine_changed_after_ready"])
 def test_cutover_order(monkeypatch, tmp_path, target_id, outcome):
     events = []
+    engine = ["engine-target"]
     source_id = "d" * 64
     attrs = {"Id": source_id, "Image": IMAGE, "Config": {"Image": "test:latest"}}
     def remote(server, command, **kwargs):
@@ -129,6 +130,8 @@ def test_cutover_order(monkeypatch, tmp_path, target_id, outcome):
             return json.dumps({"Id": source_id, "State": {
                 "Running": False, "Restarting": False, "Status": "exited"
             }})
+        if args[0] == "info":
+            return engine[0]
         if args[0] == "ps":
             return ""
         if args[:2] == ["image", "inspect"]:
@@ -158,6 +161,11 @@ def test_cutover_order(monkeypatch, tmp_path, target_id, outcome):
     )()
     resource._extract_container_config_from_inspect = Mock(return_value={})
     resource._export_remote_image = Mock(return_value="a" * 64)
+    if outcome == "journal_engine_changed":
+        def export_and_change(*args, **kwargs):
+            engine[0] = "different-engine"
+            return "a" * 64
+        resource._export_remote_image.side_effect = export_and_change
     resource._archive_sha256 = Mock(return_value="a" * 64)
     resource._load_remote_image = Mock()
     resource._get_server_architecture = Mock(return_value="linux/amd64")
@@ -215,6 +223,8 @@ def test_cutover_order(monkeypatch, tmp_path, target_id, outcome):
         events.append("verify")
         if outcome == "not_ready":
             raise RuntimeError("unhealthy")
+        if outcome == "journal_engine_changed_after_ready":
+            engine[0] = "different-engine"
         return "healthy"
     resource._wait_for_target_ready = Mock(side_effect=verify)
     context = Mock()
@@ -235,10 +245,27 @@ def test_cutover_order(monkeypatch, tmp_path, target_id, outcome):
         resource._load_remote_image.assert_not_called()
         context.begin_finalization.assert_not_called()
         assert events == []
+    elif outcome == "journal_engine_changed":
+        body, status = result
+        assert status == 500
+        assert "engine changed" in body["error"]
+        resource._load_remote_image.assert_not_called()
+        context.begin_finalization.assert_not_called()
+        assert events == []
+    elif outcome == "journal_engine_changed_after_ready":
+        body, status = result
+        assert status == 500
+        assert body["code"] == "TARGET_NOT_READY"
+        assert events == ["run", "verify"]
+        payload = json.loads(next((tmp_path / "journal").glob("*.json")).read_text())
+        assert payload["target_engine_id"] == "engine-target"
+        assert payload["status"] == "failed"
     elif outcome == "journal_success":
         assert result["success"] is True
         payload = json.loads(next((tmp_path / "journal").glob("*.json")).read_text())
         assert payload["status"] == "completed"
+        assert payload["schema_version"] == 2
+        assert payload["target_engine_id"] == "engine-target"
         assert payload["recovery"]["resources"][-1]["container_id"] == CID
         assert events == ["run", "verify", "stop", "completed"]
     elif outcome.startswith("preflight_"):

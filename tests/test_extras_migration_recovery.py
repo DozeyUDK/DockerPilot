@@ -198,3 +198,51 @@ def test_journal_survives_abrupt_process_exit(tmp_path):
     assert data["recovery"]["resources"] == [
         {"kind": "container", "reference": "demo", "stage": "attempted"}
     ]
+
+
+def test_bound_journal_never_rebinds_after_engine_change(tmp_path):
+    import json
+    from unittest.mock import Mock
+    from backend.services.migration_recovery import RecoveryJournal, RecoveryJournalError
+    journal = RecoveryJournal(tmp_path / "recovery", "source", "target")
+    ledger = MigrationRecovery(journal)
+    probe = Mock(side_effect=["engine-one", "engine-one", "engine-two"])
+    ledger.bind_target_engine(probe)
+    ledger.record("image", "sha256:" + "a" * 64, "attempted")
+    with pytest.raises(RecoveryJournalError, match="engine changed"):
+        ledger.record("volume", "data", "attempted")
+    ledger.finish(success=False)
+    data = json.loads((journal.directory / (journal.id + ".json")).read_text())
+    assert data["schema_version"] == 2
+    assert data["target_engine_id"] == "engine-one"
+    assert data["status"] == "failed"
+    assert len(data["recovery"]["resources"]) == 1
+    with pytest.raises(RecoveryJournalError, match="already bound"):
+        ledger.bind_target_engine(lambda: "engine-two")
+
+
+@pytest.mark.parametrize("value", [None, "", "engine bad", "x" * 129])
+def test_bad_engine_id_blocks_binding(tmp_path, value):
+    from backend.services.migration_recovery import RecoveryJournal, RecoveryJournalError
+    journal = RecoveryJournal(tmp_path / "recovery", "source", "target")
+    ledger = MigrationRecovery(journal)
+    with pytest.raises(RecoveryJournalError):
+        ledger.bind_target_engine(lambda: value)
+    assert not journal.directory.exists()
+
+
+def test_copy_planning_engine_mismatch_blocks_binding(tmp_path):
+    from backend.services.migration_recovery import RecoveryJournal, RecoveryJournalError
+    ledger = MigrationRecovery(RecoveryJournal(tmp_path / "recovery", "local", "target"))
+    with pytest.raises(RecoveryJournalError, match="engine changed"):
+        ledger.bind_target_engine(lambda: "new-engine", expected="original-engine")
+
+
+def test_unavailable_engine_blocks_next_mutation(tmp_path):
+    from unittest.mock import Mock
+    from backend.services.migration_recovery import RecoveryJournal, RecoveryJournalError
+    ledger = MigrationRecovery(RecoveryJournal(tmp_path / "recovery", "source", "target"))
+    ledger.bind_target_engine(Mock(side_effect=["engine-one", OSError("offline")]))
+    with pytest.raises(RecoveryJournalError, match="Could not verify"):
+        ledger.record("volume", "data", "attempted")
+    assert ledger.report() is None

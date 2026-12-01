@@ -7,7 +7,7 @@ import stat
 from pathlib import Path
 
 from backend.services.migration_recovery import (
-    RecoveryJournal, RecoveryJournalError, _private_directory, safe_recovery_report,
+    RecoveryJournal, RecoveryJournalError, _private_directory, safe_recovery_report, validated_engine_id,
 )
 
 _MAX_BYTES = 2 * 1024 * 1024
@@ -44,7 +44,7 @@ def read_journal(directory, journal_id):
         raise RecoveryJournalError("Recovery journal too large.")
     data = json.loads(raw)
     if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
-            or data["schema_version"] != 1 or data.get("journal_id") != journal_id
+            or data["schema_version"] not in (1, 2) or data.get("journal_id") != journal_id
             or data.get("status") not in ("in_progress", "failed", "completed")):
         raise RecoveryJournalError("Invalid recovery journal.")
     report = safe_recovery_report(data.get("recovery"))
@@ -52,9 +52,12 @@ def read_journal(directory, journal_id):
     target = RecoveryJournal._server_id(data.get("target_server_id"))
     if report is None or report.get("journal_id") != journal_id or source is None or target is None:
         raise RecoveryJournalError("Invalid recovery journal payload.")
-    return {"journal_id": journal_id, "status": data["status"],
-            "source_server_id": source, "target_server_id": target,
-            "recovery": report}
+    result = {"journal_id": journal_id, "status": data["status"],
+              "source_server_id": source, "target_server_id": target,
+              "schema_version": data["schema_version"], "recovery": report}
+    if data["schema_version"] == 2:
+        result["target_engine_id"] = validated_engine_id(data.get("target_engine_id"))
+    return result
 
 
 def list_journals(directory, *, after=""):
@@ -134,7 +137,13 @@ def reconcile_journal(journal, load_servers_config, execute_docker, execute_comm
         result["observations"] = [{**entry, "presence": "unknown"} for entry in resources]
         return result
 
-    result["target_status"] = "observed_unverified_engine"
+    expected = journal.get("target_engine_id") if journal.get("schema_version") == 2 else None
+    if journal.get("schema_version") == 2 and expected != result["current_engine_id"]:
+        result["target_status"] = "engine_mismatch"
+        result["observations"] = [{**entry, "presence": "unknown"} for entry in resources]
+        return result
+    result["target_status"] = "observed_verified_engine" if expected else "observed_unverified_engine"
+    result["target_identity_verified"] = expected is not None
     inventories = {}
     for kind in {entry["kind"] for entry in resources}:
         try:
@@ -174,4 +183,14 @@ def reconcile_journal(journal, load_servers_config, execute_docker, execute_comm
             except Exception:
                 pass
         result["observations"].append(observation)
+    if expected is not None:
+        try:
+            observed = validated_engine_id(execute_docker(server, "info --format '{{.ID}}'"))
+            status = "engine_mismatch" if observed != expected else None
+        except Exception:
+            status = "unavailable"
+        if status is not None:
+            result["target_identity_verified"] = False
+            result["target_status"] = status
+            result["observations"] = [{**entry, "presence": "unknown"} for entry in resources]
     return result
