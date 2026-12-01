@@ -1,0 +1,182 @@
+"""Read back restored mounts instead of trusting a successful extraction."""
+import io
+import logging
+import os
+import shlex
+import subprocess
+import sys
+import tarfile
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "DockerPilotExtras"))
+from backend.resources.migration import create_migration_resource
+
+
+@pytest.fixture
+def resource():
+    shell, command, docker = Mock(), Mock(), Mock()
+    instance = create_migration_resource(
+        Resource=object, app=SimpleNamespace(logger=logging.getLogger(__name__)),
+        request=None, datetime_cls=datetime, migration_progress={}, migration_cancel_flags={},
+        load_servers_config=Mock(), get_dockerpilot=Mock(),
+        execute_command_via_ssh=command, execute_docker_command_via_ssh=docker,
+        save_deployment_config=Mock(), infer_port_mapping_for_host_network=Mock(),
+        execute_shell_script_via_ssh=shell,
+    )()
+    return instance, shell, command, docker
+
+
+def write_archive(path, members):
+    with tarfile.open(path, "w") as archive:
+        for name, kind, value, mode, uid, gid in members:
+            info = tarfile.TarInfo(name)
+            info.mode, info.uid, info.gid = mode, uid, gid
+            if kind == "file":
+                info.size = len(value)
+                archive.addfile(info, io.BytesIO(value))
+            else:
+                info.type = {
+                    "dir": tarfile.DIRTYPE, "symlink": tarfile.SYMTYPE,
+                    "hardlink": tarfile.LNKTYPE, "fifo": tarfile.FIFOTYPE,
+                }[kind]
+                if kind in ("symlink", "hardlink"):
+                    info.linkname = value
+                archive.addfile(info)
+    return path
+
+
+def file(name="a", data=b"abc", mode=0o644, uid=1000, gid=1000):
+    return name, "file", data, mode, uid, gid
+
+
+def manifest(instance, path):
+    return instance._mount_archive_manifest(str(path), Mock())
+
+
+def test_order_and_header_encoding_are_not_content_differences(resource, tmp_path):
+    instance, *_ = resource
+    directory = (".", "dir", "", 0o755, 1000, 1000)
+    symlink = ("link", "symlink", "a", 0o777, 1000, 1000)
+    first = write_archive(tmp_path / "first", [directory, file(), symlink])
+    second = write_archive(tmp_path / "second", [symlink, file("./a"), directory])
+    assert manifest(instance, first) == manifest(instance, second)
+
+
+@pytest.mark.parametrize("changed", [
+    file(data=b"abd"), file(mode=0o600), file(uid=0), file(gid=0),
+    file(name="b"), ("a", "symlink", "b", 0o777, 1000, 1000),
+    ("a", "fifo", "", 0o644, 1000, 1000),
+])
+def test_content_and_metadata_differences(resource, tmp_path, changed):
+    instance, *_ = resource
+    first = write_archive(tmp_path / "first", [file()])
+    second = write_archive(tmp_path / "second", [changed])
+    assert manifest(instance, first) != manifest(instance, second)
+
+
+def test_hardlink_group_is_independent_of_tar_order(resource, tmp_path):
+    instance, *_ = resource
+    first = write_archive(tmp_path / "first", [
+        file("a"), ("b", "hardlink", "a", 0o644, 1000, 1000),
+        ("c", "hardlink", "b", 0o644, 1000, 1000)])
+    second = write_archive(tmp_path / "second", [
+        file("c"), ("a", "hardlink", "c", 0o644, 1000, 1000),
+        ("b", "hardlink", "c", 0o644, 1000, 1000)])
+    separate = write_archive(tmp_path / "separate", [file("a"), file("b"), file("c")])
+    assert manifest(instance, first) == manifest(instance, second)
+    assert manifest(instance, first) != manifest(instance, separate)
+
+
+@pytest.mark.parametrize("members", [
+    [], [file("../escape")], [file("/absolute")], [file(), file("./a")],
+    [file(), ("b", "hardlink", "missing", 0o644, 1000, 1000)],
+    [file(), ("b", "hardlink", "c", 0o644, 1000, 1000),
+     ("c", "hardlink", "b", 0o644, 1000, 1000)],
+])
+def test_invalid_manifest_fails_closed(resource, tmp_path, members):
+    instance, *_ = resource
+    with pytest.raises(RuntimeError):
+        manifest(instance, write_archive(tmp_path / "invalid", members))
+
+
+def test_manifest_streams_data_and_checks_cancellation(resource, tmp_path):
+    instance, *_ = resource
+    path = write_archive(tmp_path / "large", [file(data=b"x" * (3 * 1024 * 1024))])
+    cancel = Mock(side_effect=[None, None, RuntimeError("cancelled")])
+    with pytest.raises(RuntimeError, match="cancelled"):
+        instance._mount_archive_manifest(str(path), cancel)
+
+
+@pytest.mark.parametrize("kind", ["dir", "file"])
+@pytest.mark.parametrize("change", ["none", "content", "extra", "mode", "missing"])
+def test_restore_readback_real_tar(resource, tmp_path, kind, change):
+    instance, shell, _, _ = resource
+    root = tmp_path / "restored data"
+    root.mkdir()
+    data = root / "data.bin"
+    data.write_bytes(b"original")
+    source = tmp_path / "source.tar"
+    member = "./data.bin" if kind == "file" else "."
+    subprocess.run(["tar", "-cpf", str(source), "-C", str(root), member], check=True)
+    expected = manifest(instance, source)
+    if change == "content":
+        data.write_bytes(b"modified")
+    elif change == "extra":
+        (root / "extra").write_bytes(b"other")
+    elif change == "mode":
+        data.chmod(0o600 if data.stat().st_mode & 0o777 != 0o600 else 0o644)
+    elif change == "missing":
+        data.unlink()
+    paths = []
+
+    # Shell is simulated, but the readback archive is generated from real files.
+    def archive_target(server, command):
+        args = shlex.split(command)
+        assert server is None
+        assert args[args.index("--mount") + 1].endswith(",readonly")
+        assert args[-4] == "/verify" and args[-3] == member and args[-2] == ">"
+        paths.append(Path(args[-1]))
+        subprocess.run(["tar", "-cpf", args[-1], "-C", str(root), member], check=True)
+    shell.side_effect = archive_target
+    target = data if kind == "file" else root
+    if change == "none" or (change == "extra" and kind == "file"):
+        instance._verify_restored_mount(None, "bind", str(target), kind, expected, Mock())
+    else:
+        with pytest.raises((RuntimeError, subprocess.CalledProcessError)):
+            instance._verify_restored_mount(None, "bind", str(target), kind, expected, Mock())
+    assert paths and all(not p.exists() and not p.parent.exists() for p in paths)
+
+
+def test_remote_volume_readback_uses_readonly_and_checksum(resource, tmp_path):
+    instance, shell, command, docker = resource
+    source = write_archive(tmp_path / "source", [file()])
+    expected = manifest(instance, source)
+    target = {"id": "target"}
+    remote = "/tmp/dockerpilot-mount-verify-123/archive.tar"
+    instance._new_remote_archive = Mock(return_value=remote)
+    instance._seal_remote_archive = Mock()
+    instance._cleanup_remote_archive = Mock()
+    docker.return_value = "copied-volume"
+    instance._archive_sha256 = Mock(return_value="a" * 64)
+    local_paths = []
+    def download(server, path, local):
+        assert server == target and path == remote
+        local_paths.append(Path(local))
+        Path(local).write_bytes(source.read_bytes())
+    instance._download_file_from_server = Mock(side_effect=download)
+    instance._verify_restored_mount(target, "volume", "copied-volume", None, expected, Mock())
+    args = shlex.split(shell.call_args.args[1])
+    assert args[args.index("--mount") + 1] == "type=volume,source=copied-volume,target=/verify,readonly,volume-nocopy"
+    assert instance._archive_sha256.call_count == 2
+    instance._cleanup_remote_archive.assert_called_once_with(target, remote)
+    assert not local_paths[0].parent.exists()
+    instance._archive_sha256.side_effect = ["a" * 64, "b" * 64]
+    with pytest.raises(RuntimeError, match="verification archive SHA-256"):
+        instance._verify_restored_mount(target, "volume", "copied-volume", None, expected, Mock())
+    assert instance._cleanup_remote_archive.call_count == 2
+    assert not local_paths[-1].parent.exists()
