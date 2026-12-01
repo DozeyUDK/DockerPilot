@@ -64,6 +64,12 @@ def safe_recovery_report(value):
     return result
 
 
+def validated_engine_id(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9:_-]{1,128}", value.strip()):
+        raise RecoveryJournalError("Could not verify target Docker engine identity.")
+    return value.strip()
+
+
 class RecoveryJournalError(RuntimeError):
     """The recovery record could not be made durable."""
 
@@ -100,6 +106,7 @@ class RecoveryJournal:
         self.created_at = datetime.now(timezone.utc).isoformat()
         self.source_server_id = self._server_id(source_server_id)
         self.target_server_id = self._server_id(target_server_id)
+        self.target_engine_id = None
 
     @staticmethod
     def _server_id(value):
@@ -135,7 +142,9 @@ class RecoveryJournal:
             if path.is_symlink():
                 raise RecoveryJournalError("Invalid migration recovery journal path.")
             payload = {
-                "schema_version": 1, "journal_id": self.id, "status": status,
+                "schema_version": 2 if self.target_engine_id is not None else 1,
+                "journal_id": self.id, "status": status,
+                **({"target_engine_id": self.target_engine_id} if self.target_engine_id is not None else {}),
                 "source_server_id": self.source_server_id,
                 "target_server_id": self.target_server_id,
                 "created_at": self.created_at,
@@ -168,6 +177,29 @@ class MigrationRecovery:
         self._resources = {}
         self._truncated = False
         self._journal = journal
+        self._engine_probe = None
+
+    def bind_target_engine(self, probe, *, expected=None):
+        """Pin the first observed engine; never silently rebind an operation."""
+        if self._journal is None:
+            return
+        if self._engine_probe is not None:
+            raise RecoveryJournalError("Target Docker engine already bound.")
+        engine = validated_engine_id(probe())
+        if expected is not None and engine != validated_engine_id(expected):
+            raise RecoveryJournalError("Target Docker engine changed.")
+        self._journal.target_engine_id = engine
+        self._engine_probe = probe
+
+    def check_target_engine(self):
+        if self._engine_probe is None:
+            return
+        try:
+            actual = validated_engine_id(self._engine_probe())
+        except Exception as exc:
+            raise RecoveryJournalError("Could not verify target Docker engine identity.") from exc
+        if actual != self._journal.target_engine_id:
+            raise RecoveryJournalError("Target Docker engine changed; refusing further migration operations.")
 
     def _persist(self, status):
         if self._journal is not None:
@@ -179,6 +211,7 @@ class MigrationRecovery:
         self._persist("completed" if success else "failed")
 
     def record(self, kind, reference, stage, *, container_id=None):
+        self.check_target_engine()
         entry = _safe_entry({"kind": kind, "reference": reference, "stage": stage,
                              "container_id": container_id})
         if entry is None or ((kind, reference) not in self._resources and len(self._resources) >= _LIMIT):

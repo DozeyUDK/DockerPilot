@@ -669,3 +669,11 @@ inventory at the time of the request. A bind path stat is a host observation,
 not proof of the filesystem mounted inside the Docker engine. In-progress
 records may belong to a live operation. No journal status is changed by
 reconciliation, and no cleanup is authorized.
+
+New migration journals use schema v2 and bind the target Docker Engine ID
+before image import. The backend rechecks that ID at tracked mutation
+checkpoints and before source cutover. Reconciliation refuses resource probes
+on a mismatched engine and discards observations if the engine changes during
+the scan. Version 1 journals remain readable with unverified target identity.
+These are observation-based checks, not atomic engine locks; an engine ID
+does not authenticate a host or establish resource ownership.

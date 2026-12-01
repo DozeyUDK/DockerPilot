@@ -208,3 +208,44 @@ def test_demo_access_denied_before_files_or_network(saved):
     assert detail().get(saved.id)[1] == 403
     docker.assert_not_called()
     command.assert_not_called()
+
+
+@pytest.mark.parametrize("first,last,expected", [
+    ("engine-one", "engine-one", "observed_verified_engine"),
+    ("engine-two", "engine-two", "engine_mismatch"),
+    ("engine-one", "engine-two", "engine_mismatch"),
+    ("engine-one", None, "unavailable"),
+])
+def test_v2_reconciliation_engine_binding(tmp_path, first, last, expected):
+    journal = RecoveryJournal(tmp_path / "recovery", "source", "target")
+    ledger = MigrationRecovery(journal)
+    ledger.bind_target_engine(lambda: "engine-one")
+    ledger.record("volume", "data", "attempted")
+    data = read_journal(journal.directory, journal.id)
+    assert data["schema_version"] == 2
+    assert data["target_engine_id"] == "engine-one"
+    ids = iter([first, last])
+    def probe(server, cmd):
+        if cmd.startswith("info"):
+            return next(ids)
+        assert cmd == "volume ls --quiet"
+        return "data"
+    docker = Mock(side_effect=probe)
+    command = Mock()
+    result = reconcile_journal(data, lambda: {"servers": [{"id": "target"}]}, docker, command)
+    assert result["target_status"] == expected
+    assert result["target_identity_verified"] is (expected == "observed_verified_engine")
+    assert result["observations"][0]["presence"] == ("present" if expected == "observed_verified_engine" else "unknown")
+    assert result["ownership_confirmed"] is False
+    if first != "engine-one":
+        assert docker.call_count == 1
+    command.assert_not_called()
+
+
+def test_v2_missing_engine_is_unreadable(saved):
+    path = saved.directory / (saved.id + ".json")
+    body = json.loads(path.read_text())
+    body["schema_version"] = 2
+    path.write_text(json.dumps(body))
+    with pytest.raises(RecoveryJournalError):
+        read_journal(saved.directory, saved.id)

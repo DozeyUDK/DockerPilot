@@ -495,6 +495,16 @@ def create_migration_resource(
                         update_progress('failed', 0, 'Source server not found')
                         return {'error': 'Source server not found'}, 404
                 
+                if recovery_journal_dir is not None:
+                    # Copy planning may have read a separate config snapshot.
+                    # Use its validated target consistently for the entire copy.
+                    if copy_only:
+                        target_server = copy_target
+                    recovery.bind_target_engine(
+                        lambda: self._copy_engine_id(target_server),
+                        expected=target_engine if copy_only else None,
+                    )
+
                 app.logger.info(f"Starting migration of {container_name} from {source_server_id} to {target_server_id}")
                 
                 # Step 1: Extract container configuration from source
@@ -816,12 +826,14 @@ def create_migration_resource(
                         self._load_remote_image(
                             target_server, image_export_path, upload_progress,
                             check_cancel, update_progress, expected_sha256=expected_image_sha256,
+                            **({"engine_guard": recovery.check_target_engine} if recovery_journal_dir is not None else {}),
                         )
 
                     destination = None if target_server_id == 'local' else target_server
                     self._verify_image_identity(destination, image_id)
                     recovery.record("image", image_id, "verified")
                     if not copy_only:
+                        recovery.check_target_engine()
                         # Preserve the deployment-config tag even when save fell back to the ID.
                         # The tag is operation-specific and is never used to select the runtime image.
                         if destination is None:
@@ -1143,6 +1155,7 @@ def create_migration_resource(
                     update_progress('stopping_source', 95, 'Stopping source container...')
                     check_cancel()
                     try:
+                        recovery.check_target_engine()
                         self._stop_original_source(
                             source_server, source_container_id,
                             local_client=pilot.client if source_server_id == 'local' else None,
@@ -1155,6 +1168,7 @@ def create_migration_resource(
                                 'created_container_id': created_container_id,
                                 'source_container_id': source_container_id}, 500
 
+                recovery.check_target_engine()
                 update_progress('completed', 100, f'Migration completed successfully! Container {container_name} is running on target server.')
 
                 # Clean up progress after success
@@ -1833,7 +1847,7 @@ def create_migration_resource(
                 self._cleanup_remote_archive(server_config, remote_path)
 
         def _load_remote_image(self, server_config, local_path, progress_callback,
-                               check_cancel, update_progress, *, expected_sha256):
+                               check_cancel, update_progress, *, expected_sha256, engine_guard=None):
             """Upload and load an operation-owned archive, releasing all resources."""
             file_size = os.path.getsize(local_path)
             if file_size == 0:
@@ -1876,6 +1890,8 @@ def create_migration_resource(
                 if self._archive_sha256(server_config, remote_path, check_cancel) != expected_sha256:
                     raise RuntimeError("Image archive SHA-256 mismatch before load.")
                 check_cancel()
+                if engine_guard is not None:
+                    engine_guard()
                 return execute_docker_command_via_ssh(
                     server_config, f"load -i {remote_path}", return_stderr=True
                 )
