@@ -8,14 +8,14 @@ Built by `tools/secure_deploy/build_root_broker_staging.py` into:
 
 `.staging/11d2a/` (gitignored)
 
-Dozeyguard source: monorepo `components/dozeyguard` (override with `DOZEYGUARD_SRC`).
+RMG source: monorepo `components/rmg` (override with `RMG_SRC`).
 
 Target install layout:
 
 | Path | Purpose |
 |------|---------|
 | `/usr/libexec/dockerpilot-secure-broker/` | broker entry + Python package + schemas + VERSION/MANIFEST |
-| `/usr/libexec/dockerpilot-secure-broker/bin/dozeyguard` | pinned release binary |
+| `/usr/libexec/dockerpilot-secure-broker/bin/rmg` | pinned release binary |
 | `/etc/dockerpilot-secure-broker/` | config template → materialized config, policy.toml |
 | `/var/lib/dockerpilot-secure-broker/` | state/approvals/runs |
 | `/run/dockerpilot-secure-broker/broker.sock` | systemd socket |

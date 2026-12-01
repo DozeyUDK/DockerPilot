@@ -243,7 +243,7 @@ function SecureDeploy() {
         <div className="secure-deploy-header-copy">
           <h2 className="card-title" id="secure-deploy-title">Secure Deploy</h2>
           <p>
-            Spec → Dozeyguard → firewall plan preview. No deployment changes are applied from this screen.
+            Spec → RMG → firewall plan preview. No deployment changes are applied from this screen.
           </p>
         </div>
         <span className="secure-deploy-badge">{badge}</span>
@@ -443,8 +443,8 @@ function SecureDeploy() {
                 <pre>{JSON.stringify(preview.preview?.hashes || {}, null, 2)}</pre>
               </div>
               <div>
-                <strong>Dozeyguard findings</strong>
-                <pre>{JSON.stringify(preview.preview?.dozeyguard?.findings || [], null, 2)}</pre>
+                <strong>RMG findings</strong>
+                <pre>{JSON.stringify(preview.preview?.rmg?.findings || [], null, 2)}</pre>
               </div>
               <div>
                 <strong>Firewall actions</strong>

@@ -1,4 +1,4 @@
-//! Dozeyguard JSON contract v1.
+//! RMG JSON contract v1.
 //!
 //! Exit code compatibility (unchanged):
 //! - `0` — no non-excepted finding at or above `--fail-on` (pass or warn)
@@ -91,7 +91,7 @@ struct JsonReport {
 
 fn scanner_info() -> ScannerInfo {
     ScannerInfo {
-        name: "dozeyguard",
+        name: "rmg",
         version: env!("CARGO_PKG_VERSION"),
     }
 }
@@ -184,7 +184,7 @@ struct CanonicalParts<'a> {
 fn canonical_result_bytes(parts: CanonicalParts<'_>) -> Vec<u8> {
     let value = json!({
         "contract_version": parts.contract_version,
-        "scanner": {"name": "dozeyguard", "version": parts.scanner_version},
+        "scanner": {"name": "rmg", "version": parts.scanner_version},
         "input": {
             "format": "compose-json",
             "sha256": parts.input_sha256,

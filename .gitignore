@@ -125,5 +125,5 @@ broker.sock
 *.sock
 *.pid
 
-# Dozeyguard component (Rust build artifacts; never commit)
-components/dozeyguard/target/
+# RMG component (Rust build artifacts; never commit)
+components/rmg/target/

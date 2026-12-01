@@ -1,9 +1,9 @@
-# Dozeyguard JSON Contract v1
+# RMG JSON Contract v1
 
 `contract_version: 1` is the stable machine-readable report emitted by:
 
 ```bash
-dozeyguard scan --input compose.json --input-format compose-json \
+rmg scan --input compose.json --input-format compose-json \
   --policy policy.toml --output json
 ```
 

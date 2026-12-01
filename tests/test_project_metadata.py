@@ -25,17 +25,17 @@ def test_release_metadata_versions_stay_in_sync():
         frontend = json.load(file_obj)
     with (root / "DockerPilotExtras" / "frontend" / "package-lock.json").open(encoding="utf-8") as file_obj:
         frontend_lock = json.load(file_obj)
-    with (root / "components" / "dozeyguard" / "Cargo.toml").open("rb") as file_obj:
-        dozeyguard = tomllib.load(file_obj)
-    with (root / "components" / "dozeyguard" / "Cargo.lock").open("rb") as file_obj:
-        dozeyguard_lock = tomllib.load(file_obj)
+    with (root / "components" / "rmg" / "Cargo.toml").open("rb") as file_obj:
+        rmg = tomllib.load(file_obj)
+    with (root / "components" / "rmg" / "Cargo.lock").open("rb") as file_obj:
+        rmg_lock = tomllib.load(file_obj)
 
     assert frontend["version"] == version
     assert frontend_lock["version"] == version
     assert frontend_lock["packages"][""]["version"] == version
-    assert dozeyguard["package"]["version"] == version
-    locked_dozeyguard = next(package for package in dozeyguard_lock["package"] if package["name"] == "dozeyguard")
-    assert locked_dozeyguard["version"] == version
+    assert rmg["package"]["version"] == version
+    locked_rmg = next(package for package in rmg_lock["package"] if package["name"] == "rmg")
+    assert locked_rmg["version"] == version
 
     readme = (root / "README.md").read_text(encoding="utf-8")
     extras_client = (root / "DockerPilotExtras" / "backend" / "secure_deploy" / "broker_client.py").read_text(encoding="utf-8")

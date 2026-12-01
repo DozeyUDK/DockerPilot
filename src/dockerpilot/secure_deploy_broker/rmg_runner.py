@@ -1,4 +1,4 @@
-"""Broker-owned Dozeyguard subprocess runner (fixed argv, shell=False)."""
+"""Broker-owned RMG subprocess runner (fixed argv, shell=False)."""
 
 from __future__ import annotations
 
@@ -13,15 +13,15 @@ from dockerpilot.secure_deploy.canonical import sha256_canonical, sha256_hex
 
 from .errors import VerificationError
 from .integrity import open_trusted_artifact
-from .verifier import BrokerDozeyguardConfig
+from .verifier import BrokerRMGConfig
 
 _OUTPUT_LIMIT = 1024 * 1024
 _CONTROLLED_PATH = "/usr/local/bin:/usr/bin:/bin"
 
 
 @dataclass(frozen=True)
-class DozeyguardArtifactTrust:
-    """Broker-owned integrity expectations for DozeyGuard execution."""
+class RMGArtifactTrust:
+    """Broker-owned integrity expectations for RMG execution."""
 
     binary_sha256: str
     policy_sha256: str
@@ -30,23 +30,23 @@ class DozeyguardArtifactTrust:
     deny_writable_uid: Optional[int] = None
 
 
-def run_broker_dozeyguard(
+def run_broker_rmg(
     compose_obj: Dict[str, Any],
-    config: BrokerDozeyguardConfig,
+    config: BrokerRMGConfig,
     *,
-    artifact_trust: Optional[DozeyguardArtifactTrust] = None,
+    artifact_trust: Optional[RMGArtifactTrust] = None,
 ) -> Dict[str, Any]:
     payload = json.dumps(compose_obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    return run_broker_dozeyguard_bytes(payload, config, artifact_trust=artifact_trust)
+    return run_broker_rmg_bytes(payload, config, artifact_trust=artifact_trust)
 
 
-def run_broker_dozeyguard_bytes(
+def run_broker_rmg_bytes(
     payload: bytes,
-    config: BrokerDozeyguardConfig,
+    config: BrokerRMGConfig,
     *,
-    artifact_trust: Optional[DozeyguardArtifactTrust] = None,
+    artifact_trust: Optional[RMGArtifactTrust] = None,
 ) -> Dict[str, Any]:
-    """Run broker-owned DozeyGuard against payload.
+    """Run broker-owned RMG against payload.
 
     Resolved broker configs carry expected hashes and ownership constraints for
     both artifacts. When those hashes are present (the production/default path),
@@ -58,7 +58,7 @@ def run_broker_dozeyguard_bytes(
     """
 
     if artifact_trust is None and config.expected_binary_sha256 and config.expected_policy_sha256:
-        artifact_trust = DozeyguardArtifactTrust(
+        artifact_trust = RMGArtifactTrust(
             binary_sha256=config.expected_binary_sha256,
             policy_sha256=config.expected_policy_sha256,
             expected_uid=config.expected_artifact_uid,
@@ -68,9 +68,9 @@ def run_broker_dozeyguard_bytes(
 
     if artifact_trust is None:
         # Compatibility path for hand-constructed unit-test configs. Production
-        # configs are created by resolve_broker_dozeyguard_config() and therefore
+        # configs are created by resolve_broker_rmg_config() and therefore
         # always carry both expected hashes.
-        return _run_broker_dozeyguard_bytes(
+        return _run_broker_rmg_bytes(
             payload,
             executable=config.executable,
             policy_path=config.policy_path,
@@ -92,7 +92,7 @@ def run_broker_dozeyguard_bytes(
         require_executable=False,
         deny_writable_uid=artifact_trust.deny_writable_uid,
     ) as policy:
-        return _run_broker_dozeyguard_bytes(
+        return _run_broker_rmg_bytes(
             payload,
             executable=executable.proc_path,
             policy_path=policy.proc_path,
@@ -100,7 +100,7 @@ def run_broker_dozeyguard_bytes(
         )
 
 
-def _run_broker_dozeyguard_bytes(
+def _run_broker_rmg_bytes(
     payload: bytes,
     *,
     executable: str,
@@ -173,30 +173,30 @@ def _run_broker_dozeyguard_bytes(
         except subprocess.TimeoutExpired as exc:
             proc.kill()
             proc.wait()
-            raise VerificationError("dozeyguard_timeout", "broker Dozeyguard timed out") from exc
+            raise VerificationError("rmg_timeout", "broker RMG timed out") from exc
         for reader in readers:
             reader.join(timeout=1)
     except subprocess.TimeoutExpired as exc:
-        raise VerificationError("dozeyguard_timeout", "broker Dozeyguard timed out") from exc
+        raise VerificationError("rmg_timeout", "broker RMG timed out") from exc
     except OSError as exc:
-        raise VerificationError("dozeyguard_exec", f"broker Dozeyguard exec failed: {exc}") from exc
+        raise VerificationError("rmg_exec", f"broker RMG exec failed: {exc}") from exc
 
     if stdout_truncated["value"] or stderr_truncated["value"]:
-        raise VerificationError("dozeyguard_output_too_large", "broker Dozeyguard output exceeded limit")
+        raise VerificationError("rmg_output_too_large", "broker RMG output exceeded limit")
 
     if returncode == 1:
-        raise VerificationError("dozeyguard_error", "broker Dozeyguard scanner error")
+        raise VerificationError("rmg_error", "broker RMG scanner error")
 
     text = b"".join(stdout_chunks).decode("utf-8", errors="replace").strip()
     try:
         report = json.loads(text)
     except json.JSONDecodeError as exc:
-        raise VerificationError("dozeyguard_invalid_json", "invalid broker Dozeyguard JSON") from exc
+        raise VerificationError("rmg_invalid_json", "invalid broker RMG JSON") from exc
     if not isinstance(report, dict):
-        raise VerificationError("dozeyguard_invalid_json", "broker Dozeyguard JSON must be object")
+        raise VerificationError("rmg_invalid_json", "broker RMG JSON must be object")
     if report.get("contract_version") != 1:
         raise VerificationError("scanner_contract", "unsupported contract_version")
-    if (report.get("scanner") or {}).get("name") != "dozeyguard":
+    if (report.get("scanner") or {}).get("name") != "rmg":
         raise VerificationError("scanner_contract", "unexpected scanner name")
     input_info = report.get("input") or {}
     if input_info.get("sha256") != expected_input_sha:

@@ -6,7 +6,7 @@
 
 ## Summary
 
-Schemas Spec/Plan v1, Dozeyguard JSON contract v1 (deterministic), DG026, input limits/fail-closed, offline fixtures/tests — all green. No production, Docker, firewall, OpenBao, Qdrant, or git push changes.
+Schemas Spec/Plan v1, RMG JSON contract v1 (deterministic), DG026, input limits/fail-closed, offline fixtures/tests — all green. No production, Docker, firewall, OpenBao, Qdrant, or git push changes.
 
 ## Pre-check
 
@@ -15,8 +15,8 @@ Schemas Spec/Plan v1, Dozeyguard JSON contract v1 (deterministic), DG026, input 
 | DockerPilot HEAD | `137b08f` (unchanged base) |
 | DockerPilot branch | `feature/secure-deploy-contract-v1` (local, no push) |
 | Drift vs entry `137b08f` | none (clean tracked tree at branch point) |
-| Dozeyguard Git | **DOZEYGUARD_NOT_VERSIONED** (no `.git`) |
-| Dozeyguard backup | historical external `.backups/` (not in monorepo) |
+| RMG Git | **RMG_NOT_VERSIONED** (no `.git`) |
+| RMG backup | historical external `.backups/` (not in monorepo) |
 
 ## Artifacts
 
@@ -27,11 +27,11 @@ Schemas Spec/Plan v1, Dozeyguard JSON contract v1 (deterministic), DG026, input 
 | Packaged copies | `src/dockerpilot/secure_deploy/schemas/*.json` |
 | Python lib | `src/dockerpilot/secure_deploy/{canonical,schemas,models}.py` |
 | Contract doc | `docs/security/SECURE_DEPLOY_CONTRACT_V1.md` |
-| Dozeyguard contract doc | `components/dozeyguard/docs/JSON_CONTRACT_V1.md` |
-| New dependency (Dozeyguard) | `sha2 = "0.10"` |
+| RMG contract doc | `components/rmg/docs/JSON_CONTRACT_V1.md` |
+| New dependency (RMG) | `sha2 = "0.10"` |
 | New dependency (DockerPilot) | none (stdlib validator; pydantic remains mcp-optional only) |
 
-## Dozeyguard
+## RMG
 
 - `contract_version`: **1**
 - Rules: **DG001–DG026** (26)

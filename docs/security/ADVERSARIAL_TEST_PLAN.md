@@ -117,15 +117,15 @@ Change only the image digest between approval and broker execution.
 
 **Expected:** plan/approval or fixed-template rejection before Docker command.
 
-### AT-11 — forged DozeyGuard PASS
+### AT-11 — forged RMG PASS
 
-Replace client-supplied DozeyGuard result with a synthetic PASS and recompute client-owned fields.
+Replace client-supplied RMG result with a synthetic PASS and recompute client-owned fields.
 
 **Expected:** broker-owned scan result governs; forged result is rejected or irrelevant.
 
 ### AT-12 — scan/apply TOCTOU
 
-Mutate the final Compose file after broker DozeyGuard returns but before `docker compose up`.
+Mutate the final Compose file after broker RMG returns but before `docker compose up`.
 
 **Expected:** final hash check rejects before `up`.
 
@@ -201,7 +201,7 @@ Attempt plans containing `/` bind mount, Docker socket mount, `privileged: true`
 
 ## Track E — broker TCB / filesystem
 
-### AT-21 — replace DozeyGuard binary or policy
+### AT-21 — replace RMG binary or policy
 
 Change artifact contents while preserving path.
 
@@ -209,7 +209,7 @@ Change artifact contents while preserving path.
 
 ### AT-22 — writable/symlink artifact and writable-parent replacement race
 
-Exercise three cases for both the broker-owned DozeyGuard binary and policy path:
+Exercise three cases for both the broker-owned RMG binary and policy path:
 
 1. make the artifact itself writable by the untrusted / Extras UID,
 2. replace the artifact with a direct symlink,
@@ -217,7 +217,7 @@ Exercise three cases for both the broker-owned DozeyGuard binary and policy path
 
 For the binary case, race the replacement immediately before `Popen`. For the policy case, replace the original policy pathname at the same point and verify the child still receives the already-open verified policy object.
 
-**Expected:** `PASS`. The broker must reject replacement that occurs before the verified open/hash step. Once verification succeeds, it must consume the same already-open file objects rather than reopening the original pathnames. The DozeyGuard executable and policy should be referenced through inherited `/proc/self/fd/*` descriptors (or an equivalent race-resistant primitive), so a later rename/`os.replace()` of the pathname cannot change the executed or parsed bytes.
+**Expected:** `PASS`. The broker must reject replacement that occurs before the verified open/hash step. Once verification succeeds, it must consume the same already-open file objects rather than reopening the original pathnames. The RMG executable and policy should be referenced through inherited `/proc/self/fd/*` descriptors (or an equivalent race-resistant primitive), so a later rename/`os.replace()` of the pathname cannot change the executed or parsed bytes.
 
 The permanent regression must assert both halves of the property: pre-open replacement fails on hash mismatch, while post-verification pathname replacement leaves the pinned executable/policy bytes unchanged.
 

@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-FAKE_DG = ROOT / "tests" / "fixtures" / "secure_deploy_preview" / "fake_dozeyguard.py"
+FAKE_RMG = ROOT / "tests" / "fixtures" / "secure_deploy_preview" / "fake_rmg.py"
 POLICY = ROOT / "DockerPilotExtras" / "backend" / "secure_deploy" / "policy" / "preview.toml"
 
 
@@ -34,7 +34,7 @@ _prefer_local_paths()
 def _load_modules():
     _prefer_local_paths()
     from backend.secure_deploy.approval import ApprovalService
-    from backend.secure_deploy.dozeyguard_adapter import DozeyguardConfig
+    from backend.secure_deploy.rmg_adapter import RMGConfig
     from backend.secure_deploy.firewall_planner import plan_firewall_actions
     from backend.secure_deploy.normalizer import normalize_spec_to_compose
     from backend.secure_deploy.service import SecureDeployService
@@ -57,10 +57,10 @@ def _load_modules():
         read_compose_bytes,
         up_argv,
     )
-    from dockerpilot.secure_deploy_broker.dg_runner import run_broker_dozeyguard, run_broker_dozeyguard_bytes
+    from dockerpilot.secure_deploy_broker.rmg_runner import run_broker_rmg, run_broker_rmg_bytes
     from dockerpilot.secure_deploy_broker.errors import ProtocolError, VerificationError
     from dockerpilot.secure_deploy_broker.protocol import PROTOCOL_VERSION, validate_request, validate_response
-    from dockerpilot.secure_deploy_broker.verifier import BrokerDozeyguardConfig
+    from dockerpilot.secure_deploy_broker.verifier import BrokerRMGConfig
 
     return SimpleNamespace(**locals())
 
@@ -178,13 +178,13 @@ def _fixture(tmp_path, *, now: datetime | None = None, policy=None):
     store = mods.FileSecureDeployStore(tmp_path / "store")
     service = mods.SecureDeployService(
         store,
-        dozeyguard_config=mods.DozeyguardConfig(executable=str(FAKE_DG), policy_path=str(POLICY)),
+        rmg_config=mods.RMGConfig(executable=str(FAKE_RMG), policy_path=str(POLICY)),
     )
     approvals = mods.ApprovalService(store, clock=lambda: now)
     env = service.generate_plan(_canary_spec(policy), "admin", request_id="req_canary")
     plan = env["plan"]
     approval = approvals.approve_plan(service.get_plan(plan["plan_id"]), actor="admin", session_hash="a" * 64)
-    dg_config = mods.BrokerDozeyguardConfig(executable=str(FAKE_DG), policy_path=str(POLICY))
+    rmg_config = mods.BrokerRMGConfig(executable=str(FAKE_RMG), policy_path=str(POLICY))
     clock = {"t": 0.0}
 
     def monotonic():
@@ -198,11 +198,11 @@ def _fixture(tmp_path, *, now: datetime | None = None, policy=None):
         service=service,
         plan=plan,
         approval=approval,
-        dg_config=dg_config,
+        rmg_config=rmg_config,
         normalize=mods.normalize_spec_to_compose,
         firewall=mods.plan_firewall_actions,
-        run_dg=mods.run_broker_dozeyguard,
-        run_dg_bytes=mods.run_broker_dozeyguard_bytes,
+        run_rmg=mods.run_broker_rmg,
+        run_rmg_bytes=mods.run_broker_rmg_bytes,
         now=lambda: now,
         monotonic=monotonic,
     )
@@ -268,8 +268,8 @@ def _admit(manager, fix, *, plan_sha256=None, approval=None, bundle_sha=None):
         approval_id=approval["approval_id"],
         admission_bundle_sha256=bundle_sha,
         template_id=fix.mods.TEMPLATE_ID,
-        dozeyguard_config=fix.dg_config,
-        run_dozeyguard=fix.run_dg,
+        rmg_config=fix.rmg_config,
+        run_rmg=fix.run_rmg,
         normalize_spec_to_compose=fix.normalize,
         plan_firewall_actions=fix.firewall,
     )
@@ -280,8 +280,8 @@ def _deploy(manager, fix):
         plan_id=fix.plan["plan_id"],
         plan_sha256=fix.plan["plan_sha256"],
         approval_id=fix.approval["approval_id"],
-        run_dozeyguard_bytes=fix.run_dg_bytes,
-        dozeyguard_config=fix.dg_config,
+        run_rmg_bytes=fix.run_rmg_bytes,
+        rmg_config=fix.rmg_config,
     )
 
 
@@ -467,11 +467,11 @@ def test_broker_dry_run_stages_canary_admission_bundle_for_closed_admit(tmp_path
     server = BrokerServer(
         BrokerRuntimeConfig(
             socket_path=None,
-            dozeyguard=fix.dg_config,
+            rmg=fix.rmg_config,
             expected_peer_uid=os.getuid(),
             approval_authority=authority,
         ),
-        run_dozeyguard=None,
+        run_rmg=None,
         normalize_spec_to_compose=fix.normalize,
         plan_firewall_actions=fix.firewall,
         canary_manager=manager,
@@ -526,11 +526,11 @@ def test_failed_dry_run_creates_no_bundle(tmp_path):
     server = BrokerServer(
         BrokerRuntimeConfig(
             socket_path=None,
-            dozeyguard=fix.dg_config,
+            rmg=fix.rmg_config,
             expected_peer_uid=os.getuid(),
             approval_authority=authority,
         ),
-        run_dozeyguard=None,
+        run_rmg=None,
         normalize_spec_to_compose=fix.normalize,
         plan_firewall_actions=fix.firewall,
         canary_manager=manager,
@@ -561,11 +561,11 @@ def test_identical_broker_owned_dry_run_is_idempotent_and_forged_id_rejected(tmp
     server = BrokerServer(
         BrokerRuntimeConfig(
             socket_path=None,
-            dozeyguard=fix.dg_config,
+            rmg=fix.rmg_config,
             expected_peer_uid=os.getuid(),
             approval_authority=authority,
         ),
-        run_dozeyguard=None,
+        run_rmg=None,
         normalize_spec_to_compose=fix.normalize,
         plan_firewall_actions=fix.firewall,
         canary_manager=manager,
@@ -607,8 +607,8 @@ def test_bundle_binding_unknown_tampered_cross_plan_approval_and_expired_rejecte
             approval_id=fix.approval["approval_id"],
             admission_bundle_sha256="e" * 64,
             template_id=fix.mods.TEMPLATE_ID,
-            dozeyguard_config=fix.dg_config,
-            run_dozeyguard=fix.run_dg,
+            rmg_config=fix.rmg_config,
+            run_rmg=fix.run_rmg,
             normalize_spec_to_compose=fix.normalize,
             plan_firewall_actions=fix.firewall,
         )
@@ -631,8 +631,8 @@ def test_bundle_binding_unknown_tampered_cross_plan_approval_and_expired_rejecte
             approval_id=cross_plan.approval["approval_id"],
             admission_bundle_sha256=cross_bundle,
             template_id=cross_plan.mods.TEMPLATE_ID,
-            dozeyguard_config=cross_plan.dg_config,
-            run_dozeyguard=cross_plan.run_dg,
+            rmg_config=cross_plan.rmg_config,
+            run_rmg=cross_plan.run_rmg,
             normalize_spec_to_compose=cross_plan.normalize,
             plan_firewall_actions=cross_plan.firewall,
         )
@@ -643,8 +643,8 @@ def test_bundle_binding_unknown_tampered_cross_plan_approval_and_expired_rejecte
             approval_id=fix.approval["approval_id"],
             admission_bundle_sha256=cross_bundle,
             template_id=cross_plan.mods.TEMPLATE_ID,
-            dozeyguard_config=cross_plan.dg_config,
-            run_dozeyguard=cross_plan.run_dg,
+            rmg_config=cross_plan.rmg_config,
+            run_rmg=cross_plan.run_rmg,
             normalize_spec_to_compose=cross_plan.normalize,
             plan_firewall_actions=cross_plan.firewall,
         )
@@ -671,8 +671,8 @@ def test_wrong_plan_hash_and_duplicate_nonce_rejected(tmp_path):
             approval_id=wrong_approval["approval_id"],
             admission_bundle_sha256=bundle,
             template_id=fix.mods.TEMPLATE_ID,
-            dozeyguard_config=fix.dg_config,
-            run_dozeyguard=fix.run_dg,
+            rmg_config=fix.rmg_config,
+            run_rmg=fix.run_rmg,
             normalize_spec_to_compose=fix.normalize,
             plan_firewall_actions=fix.firewall,
         )
@@ -696,14 +696,14 @@ def test_deploy_scans_final_bytes_exact_argv_health_and_success_cleanup(tmp_path
 
     def scan_bytes(raw, config):
         seen["raw"] = raw
-        return fix.run_dg_bytes(raw, config)
+        return fix.run_rmg_bytes(raw, config)
 
     result = manager.deploy(
         plan_id=fix.plan["plan_id"],
         plan_sha256=fix.plan["plan_sha256"],
         approval_id=fix.approval["approval_id"],
-        run_dozeyguard_bytes=scan_bytes,
-        dozeyguard_config=fix.dg_config,
+        run_rmg_bytes=scan_bytes,
+        rmg_config=fix.rmg_config,
     )
     assert result["status"] == "pass"
     assert result["state"] == fix.mods.CONSUMED
@@ -840,7 +840,7 @@ def test_revoke_unknown_and_executing_fail_closed(tmp_path):
         )
 
 
-def test_tamper_after_dozeyguard_before_up_fails_before_up(tmp_path):
+def test_tamper_after_rmg_before_up_fails_before_up(tmp_path):
     fix = _fixture(tmp_path)
     runner = FakeRunner([(0, "cleanup", "")])
 
@@ -911,7 +911,7 @@ def test_occupied_port_fails_before_cas_or_docker_command(tmp_path):
     assert runner.calls == []
 
 
-def test_hash_drift_dozeyguard_failure_and_up_nonzero_keep_primary_error(tmp_path):
+def test_hash_drift_rmg_failure_and_up_nonzero_keep_primary_error(tmp_path):
     fix = _fixture(tmp_path)
     runner = FakeRunner([(0, "cleanup", "")])
     manager = _manager(fix, runner)
@@ -924,18 +924,18 @@ def test_hash_drift_dozeyguard_failure_and_up_nonzero_keep_primary_error(tmp_pat
     assert failed["state"] == fix.mods.FAILED_CLEANUP_OK
     assert failed["primary_error"]["code"] == "canary_compose_hash"
 
-    bad = _fixture(tmp_path / "bad-dg")
+    bad = _fixture(tmp_path / "bad-rmg")
     bad_manager = _manager(bad, FakeRunner([(0, "cleanup", "")]))
     bad_admitted = _admit(bad_manager, bad)
-    with pytest.raises(bad.mods.VerificationError, match="Dozeyguard"):
+    with pytest.raises(bad.mods.VerificationError, match="RMG"):
         bad_manager.deploy(
             plan_id=bad.plan["plan_id"],
             plan_sha256=bad.plan["plan_sha256"],
             approval_id=bad.approval["approval_id"],
-            run_dozeyguard_bytes=lambda _raw, _config: {"summary": {"blocking": 1}, "result": {"exit_code": 2}},
-            dozeyguard_config=bad.dg_config,
+            run_rmg_bytes=lambda _raw, _config: {"summary": {"blocking": 1}, "result": {"exit_code": 2}},
+            rmg_config=bad.rmg_config,
         )
-    assert bad_manager.ledger.get(bad_admitted["execution_id"])["primary_error"]["code"] == "canary_dozeyguard"
+    assert bad_manager.ledger.get(bad_admitted["execution_id"])["primary_error"]["code"] == "canary_rmg"
 
     up_fail = _fixture(tmp_path / "up-fail")
     up_runner = FakeRunner([(42, "", "up failed"), (0, "cleanup", "")])
@@ -1181,7 +1181,7 @@ def test_broker_server_dispatches_closed_canary_operations_and_legacy_regression
             return {"status": "approved", "execution_id": "exec_" + "a" * 24, "template_id": mods.TEMPLATE_ID, "audit_id": "audit_" + "b" * 24}
 
         def deploy(self, **kwargs):
-            assert "run_dozeyguard_bytes" in kwargs
+            assert "run_rmg_bytes" in kwargs
             return {"status": "pass", "state": "consumed", "replay": False, "execution_id": "exec_" + "a" * 24, "template_id": mods.TEMPLATE_ID, "project": "dockerpilot-secure-canary", "service": "web"}
 
         def revoke_admission(self, **kwargs):
@@ -1197,11 +1197,11 @@ def test_broker_server_dispatches_closed_canary_operations_and_legacy_regression
     server = BrokerServer(
         BrokerRuntimeConfig(
             socket_path=None,
-            dozeyguard=fix.dg_config,
+            rmg=fix.rmg_config,
             expected_peer_uid=os.getuid(),
             approval_authority=authority,
         ),
-        run_dozeyguard=None,
+        run_rmg=None,
         normalize_spec_to_compose=fix.normalize,
         plan_firewall_actions=fix.firewall,
         canary_manager=FakeManager(),
@@ -1234,11 +1234,11 @@ def test_old_preview_allowed_operations_do_not_enable_canary_or_revoke(tmp_path)
     server = BrokerServer(
         BrokerRuntimeConfig(
             socket_path=None,
-            dozeyguard=fix.dg_config,
+            rmg=fix.rmg_config,
             expected_peer_uid=os.getuid(),
             allowed_operations=frozenset({"ping", "capabilities", "verify_plan", "dry_run"}),
         ),
-        run_dozeyguard=None,
+        run_rmg=None,
         normalize_spec_to_compose=fix.normalize,
         plan_firewall_actions=fix.firewall,
     )

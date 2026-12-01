@@ -22,7 +22,7 @@ Migration: new plans from Extras embed Spec; legacy plans without it cannot pass
 5. Approval binding (dry_run)  
 6. Spec schema + hash  
 7. Re-normalize Compose + hash/model equality  
-8. Broker-owned Dozeyguard re-scan + hash/exit/blocking  
+8. Broker-owned RMG re-scan + hash/exit/blocking
 9. Recompute firewall semantic equality  
 10. Emit `broker_verification_sha256`
 

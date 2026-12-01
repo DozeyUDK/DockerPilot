@@ -15,7 +15,7 @@ from dockerpilot.secure_deploy import (
 from dockerpilot.secure_deploy.canonical import sha256_canonical
 from dockerpilot.secure_deploy.schemas import SchemaValidationError
 
-from .dozeyguard_adapter import DozeyguardConfig, resolve_dozeyguard_config, run_dozeyguard_scan
+from .rmg_adapter import RMGConfig, resolve_rmg_config, run_rmg_scan
 from .errors import SecureDeployError, ValidationFailedError
 from .firewall_planner import plan_firewall_actions
 from .normalizer import normalize_spec_to_compose
@@ -34,11 +34,11 @@ class SecureDeployService:
     def __init__(
         self,
         store: FileSecureDeployStore,
-        dozeyguard_config: Optional[DozeyguardConfig] = None,
+        rmg_config: Optional[RMGConfig] = None,
         plan_ttl_minutes: int = 30,
     ):
         self.store = store
-        self.dozeyguard_config = dozeyguard_config
+        self.rmg_config = rmg_config
         self.plan_ttl_minutes = plan_ttl_minutes
 
     def create_draft(self, spec: Dict[str, Any], actor: str) -> Dict[str, Any]:
@@ -82,8 +82,8 @@ class SecureDeployService:
         compose = normalize_spec_to_compose(spec)
         compose_sha = sha256_canonical(compose)
 
-        config = self.dozeyguard_config or resolve_dozeyguard_config()
-        report = run_dozeyguard_scan(compose, config)
+        config = self.rmg_config or resolve_rmg_config()
+        report = run_rmg_scan(compose, config)
         summary = report.get("summary") or {}
         blocking = int(summary.get("blocking") or 0)
         warnings = int(summary.get("warnings") or 0)
@@ -106,7 +106,7 @@ class SecureDeployService:
         ]
         plan_warnings = []
         if warnings:
-            plan_warnings.append("dozeyguard reported non-blocking findings")
+            plan_warnings.append("rmg reported non-blocking findings")
 
         ready = exit_code == 0 and blocking == 0
         if not ready:
@@ -122,7 +122,7 @@ class SecureDeployService:
             "spec_sha256": spec_sha,
             "normalized_compose_sha256": compose_sha,
             "source_spec": spec,
-            "dozeyguard": {
+            "rmg": {
                 "scanner_version": str(((report.get("scanner") or {}).get("version") or "unknown")),
                 "contract_version": 1,
                 "policy_sha256": str(((report.get("policy") or {}).get("sha256") or ("0" * 64))),
@@ -194,7 +194,7 @@ class SecureDeployService:
             "plan": plan,
             "preview": {
                 "compose": compose,
-                "dozeyguard": {
+                "rmg": {
                     "summary": summary,
                     "findings": report.get("findings") or [],
                     "result": report.get("result") or {},
@@ -205,7 +205,7 @@ class SecureDeployService:
                     "spec_sha256": spec_sha,
                     "normalized_compose_sha256": compose_sha,
                     "plan_sha256": plan_sha,
-                    "dozeyguard_result_sha256": plan["dozeyguard"]["result_sha256"],
+                    "rmg_result_sha256": plan["rmg"]["result_sha256"],
                 },
             },
         }
@@ -219,7 +219,7 @@ class SecureDeployService:
             "preview_redacted": redact_for_log(
                 {
                     "hashes": envelope["preview"]["hashes"],
-                    "dozeyguard_summary": summary,
+                    "rmg_summary": summary,
                     "findings": report.get("findings") or [],
                 }
             ),

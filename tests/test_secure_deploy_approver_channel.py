@@ -16,7 +16,7 @@ from dockerpilot.secure_deploy_broker.protocol import (
     validate_request,
 )
 from dockerpilot.secure_deploy_broker.server import BrokerRuntimeConfig, BrokerServer
-from dockerpilot.secure_deploy_broker.verifier import BrokerDozeyguardConfig
+from dockerpilot.secure_deploy_broker.verifier import BrokerRMGConfig
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="approval authority is POSIX-only")
 
@@ -37,11 +37,11 @@ def _server(authority):
     return BrokerServer(
         BrokerRuntimeConfig(
             socket_path=None,
-            dozeyguard=BrokerDozeyguardConfig(executable="/unused", policy_path="/unused"),
+            rmg=BrokerRMGConfig(executable="/unused", policy_path="/unused"),
             expected_peer_uid=os.getuid(),
             approval_authority=authority,
         ),
-        run_dozeyguard=None,
+        run_rmg=None,
         normalize_spec_to_compose=lambda spec: {},
         plan_firewall_actions=lambda spec, plan_sha256: {},
     )
@@ -54,7 +54,7 @@ def _fake_verification():
         "stages": [{"name": "plan_schema", "ok": True}],
         "plan_id": PLAN_ID,
         "plan_sha256": PLAN_SHA,
-        "dozeyguard_exit_code": 0,
+        "rmg_exit_code": 0,
         "blocking_findings": 0,
     }
 

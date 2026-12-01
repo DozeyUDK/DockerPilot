@@ -19,17 +19,17 @@ POLICY_SRC = ROOT / "deploy" / "policy" / "broker-preview.toml"
 BACKUP_DIR_CANARY = "/var/backups/dockerpilot-secure-broker-11d2a"
 
 
-def resolve_dozeyguard_src(repo_root: Path = ROOT) -> Path:
-    """Locate dozeyguard sources: ``DOZEYGUARD_SRC`` or monorepo ``components/dozeyguard``."""
-    env = os.environ.get("DOZEYGUARD_SRC")
+def resolve_rmg_src(repo_root: Path = ROOT) -> Path:
+    """Locate rmg sources: ``RMG_SRC`` or monorepo ``components/rmg``."""
+    env = os.environ.get("RMG_SRC")
     if env:
         path = Path(env).expanduser().resolve()
     else:
-        path = (repo_root / "components" / "dozeyguard").resolve()
+        path = (repo_root / "components" / "rmg").resolve()
     if not path.is_dir():
         raise SystemExit(
-            f"dozeyguard source missing: {path}\n"
-            "Expected monorepo path components/dozeyguard, or set DOZEYGUARD_SRC "
+            f"rmg source missing: {path}\n"
+            "Expected monorepo path components/rmg, or set RMG_SRC "
             "to an alternate checkout for local overrides."
         )
     return path
@@ -161,21 +161,21 @@ def verify_manifest_artifacts(staging: Path, manifest: dict) -> None:
             raise SystemExit(f"sha256 mismatch for {destination}")
 
 
-def build_dozeyguard() -> Path:
-    dozeyguard_src = resolve_dozeyguard_src()
-    if not dozeyguard_src.is_dir():
-        raise SystemExit(f"dozeyguard source missing: {dozeyguard_src}")
-    subprocess.run(["cargo", "fmt", "--check"], cwd=dozeyguard_src, check=True)
+def build_rmg() -> Path:
+    rmg_src = resolve_rmg_src()
+    if not rmg_src.is_dir():
+        raise SystemExit(f"rmg source missing: {rmg_src}")
+    subprocess.run(["cargo", "fmt", "--check"], cwd=rmg_src, check=True)
     subprocess.run(
         ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"],
-        cwd=dozeyguard_src,
+        cwd=rmg_src,
         check=True,
     )
-    subprocess.run(["cargo", "test", "-q"], cwd=dozeyguard_src, check=True)
-    subprocess.run(["cargo", "build", "--release", "-q"], cwd=dozeyguard_src, check=True)
-    binary = dozeyguard_src / "target" / "release" / "dozeyguard"
+    subprocess.run(["cargo", "test", "-q"], cwd=rmg_src, check=True)
+    subprocess.run(["cargo", "build", "--release", "-q"], cwd=rmg_src, check=True)
+    binary = rmg_src / "target" / "release" / "rmg"
     if not binary.is_file() or binary.is_symlink():
-        raise SystemExit("release dozeyguard missing or symlink")
+        raise SystemExit("release rmg missing or symlink")
     # Quick fixture smoke (no docker/network).
     fixture = ROOT / "tests" / "fixtures" / "secure_deploy" / "cross" / "normalized_compose.json"
     policy = POLICY_SRC
@@ -202,8 +202,8 @@ def build_dozeyguard() -> Path:
         check=False,
     )
     if proc.returncode not in (0, 2):
-        raise SystemExit(f"dozeyguard smoke failed: rc={proc.returncode} err={proc.stderr[:200]}")
-    return binary, dozeyguard_src
+        raise SystemExit(f"rmg smoke failed: rc={proc.returncode} err={proc.stderr[:200]}")
+    return binary, rmg_src
 
 
 def clear_staging(path: Path) -> None:
@@ -289,10 +289,10 @@ def main() -> int:
     clear_staging(STAGING)
     assert_staging_ready(STAGING)
 
-    binary, dozeyguard_src = build_dozeyguard()
+    binary, rmg_src = build_rmg()
     try:
         version = subprocess.check_output(
-            ["git", "-C", str(dozeyguard_src), "rev-parse", "--short", "HEAD"],
+            ["git", "-C", str(rmg_src), "rev-parse", "--short", "HEAD"],
             text=True,
             stderr=subprocess.DEVNULL,
         ).strip()
@@ -476,9 +476,9 @@ raise SystemExit(main())
         item["group"] = "root"
         artifacts.append(item)
 
-    # Dozeyguard binary + policy
-    bin_item = copy_file(binary, libexec / "bin" / "dozeyguard", 0o755)
-    bin_item["destination"] = f"{DEST_PREFIX['libexec']}/bin/dozeyguard"
+    # RMG binary + policy
+    bin_item = copy_file(binary, libexec / "bin" / "rmg", 0o755)
+    bin_item["destination"] = f"{DEST_PREFIX['libexec']}/bin/rmg"
     bin_item["owner"] = "root"
     bin_item["group"] = "root"
     artifacts.append(bin_item)
@@ -530,7 +530,7 @@ raise SystemExit(main())
         "request_timeout_seconds": 150,
         "expected_peer_user": "dockerpilot-extras",
         "allowed_approver_uids": [0],
-        "dozeyguard_path": f"{DEST_PREFIX['libexec']}/bin/dozeyguard",
+        "rmg_path": f"{DEST_PREFIX['libexec']}/bin/rmg",
         "policy_path": f"{DEST_PREFIX['etc']}/policy.toml",
         "expected_binary_sha256": binary_sha,
         "expected_policy_sha256": policy_sha,
@@ -554,7 +554,7 @@ raise SystemExit(main())
     }
     staging_config["socket_activation"] = False
     staging_config["socket_path"] = str(STAGING / "run" / "broker.sock")
-    staging_config["dozeyguard_path"] = str(libexec / "bin" / "dozeyguard")
+    staging_config["rmg_path"] = str(libexec / "bin" / "rmg")
     staging_config["policy_path"] = str(etc / "policy.toml")
     staging_config["schemas_root"] = str(libexec / "schemas")
     staging_config["state_root"] = str(var)
@@ -571,7 +571,7 @@ raise SystemExit(main())
     )
     # Do NOT stage a runtime config.json with null UID — installer materializes it.
 
-    write_text(libexec / "VERSION", f"dozeyguard={version}\nbundle=11d2a\n", 0o644)
+    write_text(libexec / "VERSION", f"rmg={version}\nbundle=11d2a\n", 0o644)
 
     # Systemd units into staging for install script.
     for unit in (
@@ -624,7 +624,7 @@ raise SystemExit(main())
             continue
         rel = path.relative_to(libexec).as_posix()
         if path.name in {"broker", "approve", "run_broker.py", "run_approve.py"} or (
-            path.name == "dozeyguard" and path.parent.name == "bin"
+            path.name == "rmg" and path.parent.name == "bin"
         ):
             mode = 0o755
         else:
@@ -652,7 +652,7 @@ raise SystemExit(main())
             raise SystemExit(f"symlink in bundle: {path}")
         if path.is_file() and path.suffix in {".py", ".json", ".toml", ".service", ".socket", ".sh", ""}:
             # Skip binary ELF
-            if path.name == "dozeyguard":
+            if path.name == "rmg":
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
             if "/home/dozey" in text:
@@ -661,8 +661,8 @@ raise SystemExit(main())
     manifest = {
         "schema_version": 1,
         "bundle": "11d2a",
-        "dozeyguard_git": version,
-        "dozeyguard_sha256": binary_sha,
+        "rmg_git": version,
+        "rmg_sha256": binary_sha,
         "policy_sha256": policy_sha,
         "allowed_operations": allowed_operations,
         "artifacts": artifacts,
@@ -677,7 +677,7 @@ raise SystemExit(main())
     logical = {
         "schema_version": 1,
         "allowed_operations": manifest["allowed_operations"],
-        "dozeyguard_sha256": binary_sha,
+        "rmg_sha256": binary_sha,
         "policy_sha256": policy_sha,
         "artifacts": [
             {
@@ -721,7 +721,7 @@ raise SystemExit(main())
         "size_bytes": size,
         "manifest_sha256": manifest_hash,
         "logical_manifest_sha256": manifest["logical_manifest_sha256"],
-        "dozeyguard_sha256": binary_sha,
+        "rmg_sha256": binary_sha,
         "policy_sha256": policy_sha,
     }, indent=2))
     return 0
@@ -787,7 +787,7 @@ PY
 [[ -f "$MANIFEST" ]] || die "manifest missing"
 [[ -x "$ROLLBACK_SCRIPT" ]] || die "rollback script missing/not executable"
 echo "$EXPECTED_MANIFEST_SHA  $MANIFEST" | sha256sum -c -
-echo "__BINARY_SHA__  $STAGING/bundle/usr/libexec/dockerpilot-secure-broker/bin/dozeyguard" | sha256sum -c -
+echo "__BINARY_SHA__  $STAGING/bundle/usr/libexec/dockerpilot-secure-broker/bin/rmg" | sha256sum -c -
 echo "__POLICY_SHA__  $STAGING/bundle/etc/dockerpilot-secure-broker/policy.toml" | sha256sum -c -
 
 # Fresh-host preflight: verify units with ExecStart temporarily rewritten to the

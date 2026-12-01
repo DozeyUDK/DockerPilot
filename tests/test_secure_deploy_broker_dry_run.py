@@ -20,7 +20,7 @@ pytest.importorskip("flask")
 pytest.importorskip("flask_restful")
 
 ROOT = Path(__file__).resolve().parents[1]
-FAKE_DG = ROOT / "tests" / "fixtures" / "secure_deploy_preview" / "fake_dozeyguard.py"
+FAKE_RMG = ROOT / "tests" / "fixtures" / "secure_deploy_preview" / "fake_rmg.py"
 POLICY = ROOT / "DockerPilotExtras" / "backend" / "secure_deploy" / "policy" / "preview.toml"
 PASS_SPEC = ROOT / "tests" / "fixtures" / "secure_deploy" / "pass" / "minimal_production_localhost.json"
 TOTP_SECRET = "JBSWY3DPEHPK3PXP"
@@ -32,7 +32,7 @@ def secure_fixture_paths(tmp_path, monkeypatch):
     directory = tmp_path / "secure-fixtures"
     directory.mkdir(mode=0o700)
     directory.chmod(0o700)
-    for name, mode in (("FAKE_DG", 0o700), ("POLICY", 0o600)):
+    for name, mode in (("FAKE_RMG", 0o700), ("POLICY", 0o600)):
         source = globals()[name]
         target = directory / source.name
         target.write_bytes(source.read_bytes())
@@ -41,10 +41,10 @@ def secure_fixture_paths(tmp_path, monkeypatch):
 
 
 def test_secure_fixture_permissions():
-    assert FAKE_DG.stat().st_mode & 0o777 == 0o700
+    assert FAKE_RMG.stat().st_mode & 0o777 == 0o700
     assert POLICY.stat().st_mode & 0o777 == 0o600
-    assert FAKE_DG.parent == POLICY.parent
-    assert FAKE_DG.parent.stat().st_mode & 0o777 == 0o700
+    assert FAKE_RMG.parent == POLICY.parent
+    assert FAKE_RMG.parent.stat().st_mode & 0o777 == 0o700
 
 
 def _prefer_local_paths() -> None:
@@ -100,10 +100,10 @@ def _load_app(monkeypatch, tmp_path, *, auth=True, totp=True, broker_socket: str
     monkeypatch.setenv("WEB_AUTH_PASSWORD", "test-pass")
     monkeypatch.setenv("WEB_AUTH_TOTP_SECRET", TOTP_SECRET if totp else "")
     monkeypatch.setenv("SECURE_DEPLOY_STORE_ROOT", str(tmp_path / "sdstore"))
-    monkeypatch.setenv("DOZEYGUARD_BIN", str(FAKE_DG))
-    monkeypatch.setenv("DOZEYGUARD_POLICY_PATH", str(POLICY))
-    monkeypatch.setenv("BROKER_DOZEYGUARD_BIN", str(FAKE_DG))
-    monkeypatch.setenv("BROKER_DOZEYGUARD_POLICY_PATH", str(POLICY))
+    monkeypatch.setenv("RMG_BIN", str(FAKE_RMG))
+    monkeypatch.setenv("RMG_POLICY_PATH", str(POLICY))
+    monkeypatch.setenv("BROKER_RMG_BIN", str(FAKE_RMG))
+    monkeypatch.setenv("BROKER_RMG_POLICY_PATH", str(POLICY))
     monkeypatch.setenv("SECRET_KEY", "test-secret-key")
     monkeypatch.setenv("SECURE_DEPLOY_TRUSTED_CLIENT", "true" if trusted_client else "false")
     if broker_socket:
@@ -195,7 +195,7 @@ def test_schema_mirrors_and_goldens_still_pass():
 def test_approval_step_up_and_state_machine(tmp_path):
     _clear_secure_deploy_modules()
     from backend.secure_deploy.approval import ApprovalService
-    from backend.secure_deploy.dozeyguard_adapter import DozeyguardConfig
+    from backend.secure_deploy.rmg_adapter import RMGConfig
     from backend.secure_deploy.errors import SecureDeployError
     from backend.secure_deploy.service import SecureDeployService
     from backend.secure_deploy.store import FileSecureDeployStore
@@ -204,7 +204,7 @@ def test_approval_step_up_and_state_machine(tmp_path):
     store = FileSecureDeployStore(tmp_path / "s")
     svc = SecureDeployService(
         store,
-        dozeyguard_config=DozeyguardConfig(executable=str(FAKE_DG), policy_path=str(POLICY)),
+        rmg_config=RMGConfig(executable=str(FAKE_RMG), policy_path=str(POLICY)),
     )
     clock = {"t": datetime.now(timezone.utc)}
 
@@ -241,14 +241,14 @@ def test_approval_step_up_and_state_machine(tmp_path):
 def test_expired_approval_does_not_block_new_approval_without_get(tmp_path):
     _clear_secure_deploy_modules()
     from backend.secure_deploy.approval import ApprovalService
-    from backend.secure_deploy.dozeyguard_adapter import DozeyguardConfig
+    from backend.secure_deploy.rmg_adapter import RMGConfig
     from backend.secure_deploy.service import SecureDeployService
     from backend.secure_deploy.store import FileSecureDeployStore
 
     store = FileSecureDeployStore(tmp_path / "s")
     svc = SecureDeployService(
         store,
-        dozeyguard_config=DozeyguardConfig(executable=str(FAKE_DG), policy_path=str(POLICY)),
+        rmg_config=RMGConfig(executable=str(FAKE_RMG), policy_path=str(POLICY)),
     )
     clock = {"t": datetime.now(timezone.utc)}
     approvals = ApprovalService(store, clock=lambda: clock["t"], ttl_minutes=10)
@@ -384,11 +384,11 @@ def test_http_broker_dry_run_does_not_require_client_supplied_admission_bundle(a
                 "status": "pass",
                 "broker_verification_sha256": "b" * 64,
                 "plan_sha256": plan_arg["plan_sha256"],
-                "dozeyguard_exit_code": 0,
+                "rmg_exit_code": 0,
                 "blocking_findings": 0,
                 "dry_run": True,
                 "canary_admission_bundle_sha256": "c" * 64,
-                "stages": [{"name": "independent_dozeyguard", "ok": True}],
+                "stages": [{"name": "independent_rmg", "ok": True}],
             }
         }
 
@@ -514,7 +514,7 @@ def test_broker_canary_dry_run(tmp_path, socket_enabled):
     _clear_secure_deploy_modules()
     _allow_local_unix_socket_connects()
     from backend.secure_deploy.broker_client import BrokerClient
-    from backend.secure_deploy.dozeyguard_adapter import DozeyguardConfig
+    from backend.secure_deploy.rmg_adapter import RMGConfig
     from backend.secure_deploy.firewall_planner import plan_firewall_actions
     from backend.secure_deploy.normalizer import normalize_spec_to_compose
     from backend.secure_deploy.service import SecureDeployService
@@ -525,7 +525,7 @@ def test_broker_canary_dry_run(tmp_path, socket_enabled):
     store = FileSecureDeployStore(tmp_path / "s")
     svc = SecureDeployService(
         store,
-        dozeyguard_config=DozeyguardConfig(executable=str(FAKE_DG), policy_path=str(POLICY)),
+        rmg_config=RMGConfig(executable=str(FAKE_RMG), policy_path=str(POLICY)),
     )
     env = _make_plan(svc)
     plan = env["plan"]
@@ -537,11 +537,11 @@ def test_broker_canary_dry_run(tmp_path, socket_enabled):
         allowed_approver_uids=frozenset({os.getuid()}),
         expected_owner_uid=os.getuid(),
     )
-    cfg = build_canary_config(sock_path, executable=str(FAKE_DG), policy_path=str(POLICY))
+    cfg = build_canary_config(sock_path, executable=str(FAKE_RMG), policy_path=str(POLICY))
     cfg.approval_authority = authority
     server = BrokerServer(
         cfg,
-        run_dozeyguard=None,
+        run_rmg=None,
         normalize_spec_to_compose=normalize_spec_to_compose,
         plan_firewall_actions=plan_firewall_actions,
     )
@@ -565,9 +565,9 @@ def test_broker_canary_dry_run(tmp_path, socket_enabled):
 
         # Forged PASS
         forged = json.loads(json.dumps(plan))
-        forged["dozeyguard"]["result_sha256"] = "f" * 64
-        forged["dozeyguard"]["exit_code"] = 0
-        forged["dozeyguard"]["blocking_findings"] = 0
+        forged["rmg"]["result_sha256"] = "f" * 64
+        forged["rmg"]["exit_code"] = 0
+        forged["rmg"]["blocking_findings"] = 0
         from dockerpilot.secure_deploy import compute_plan_sha256
 
         forged["plan_sha256"] = compute_plan_sha256(forged)
@@ -653,13 +653,13 @@ def test_broker_error_envelope_preserves_rejected_operation(tmp_path, socket_ena
     sock_path = str(tmp_path / "env.sock")
     cfg = build_canary_config(
         sock_path,
-        executable=str(FAKE_DG),
+        executable=str(FAKE_RMG),
         policy_path=str(POLICY),
         expected_peer_uid=os.getuid(),
     )
     server = BrokerServer(
         cfg,
-        run_dozeyguard=None,
+        run_rmg=None,
         normalize_spec_to_compose=normalize_spec_to_compose,
         plan_firewall_actions=plan_firewall_actions,
     )
@@ -782,10 +782,10 @@ def test_broker_accept_loop_survives_client_disconnect_before_response():
     server = BrokerServer(
         BrokerRuntimeConfig(
             socket_path=None,
-            dozeyguard=None,
+            rmg=None,
             expected_peer_uid=os.getuid(),
         ),
-        run_dozeyguard=None,
+        run_rmg=None,
         normalize_spec_to_compose=normalize_spec_to_compose,
         plan_firewall_actions=plan_firewall_actions,
     )

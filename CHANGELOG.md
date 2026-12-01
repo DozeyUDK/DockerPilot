@@ -31,9 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Plan-level `expires_at` now participates in `plan_sha256`
 - Secure Deploy broker rechecks immutable plan expiry immediately before canary execution
-- Broker-owned DozeyGuard executable/policy are pinned by verified open file descriptors
+- Broker-owned RMG executable/policy are pinned by verified open file descriptors
 - Root broker config is validated through root-owned path-chain and same-FD parsing
-- DockerPilot, DockerPilotExtras frontend and DozeyGuard release metadata are aligned to `0.9.0-pre.3`
+- DockerPilot, DockerPilotExtras frontend and RMG release metadata are aligned to `0.9.0-pre.3`
 - Removed the legacy passwordless-sudo helper and broad `NOPASSWD` backup guidance; privileged bind-mount fallback now documents scoped elevation only
 - Console logging defaults to WARNING while full application diagnostics are retained in rotated JSONL files
 - Repeated SSH probe and container-list failures are aggregated, with one recovery event reporting downtime and occurrence count

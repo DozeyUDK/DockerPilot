@@ -30,18 +30,18 @@ def fresh_staging_bundle(tmp_path_factory):
     import build_root_broker_staging as builder
 
     tmp_root = tmp_path_factory.mktemp("root-broker-staging")
-    fake_src = tmp_root / "fake-dozeyguard-src"
+    fake_src = tmp_root / "fake-rmg-src"
     fake_src.mkdir()
-    fake_bin = tmp_root / "dozeyguard"
+    fake_bin = tmp_root / "rmg"
     fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     os.chmod(fake_bin, 0o755)
 
     old_staging = builder.STAGING
     old_bundle = builder.BUNDLE
-    old_build = builder.build_dozeyguard
+    old_build = builder.build_rmg
     builder.STAGING = tmp_root / "11d2a"
     builder.BUNDLE = builder.STAGING / "bundle"
-    builder.build_dozeyguard = lambda: (fake_bin, ROOT)
+    builder.build_rmg = lambda: (fake_bin, ROOT)
     try:
         builder.main()
         STAGING = builder.STAGING
@@ -50,13 +50,13 @@ def fresh_staging_bundle(tmp_path_factory):
     finally:
         builder.STAGING = old_staging
         builder.BUNDLE = old_bundle
-        builder.build_dozeyguard = old_build
+        builder.build_rmg = old_build
 
 
 def test_bundle_no_symlinks_or_home_refs():
     for path in BUNDLE.rglob("*"):
         assert not path.is_symlink(), path
-        if path.is_file() and path.name != "dozeyguard":
+        if path.is_file() and path.name != "rmg":
             text = path.read_text(encoding="utf-8", errors="replace")
             assert "/home/dozey" not in text, path
 
@@ -92,7 +92,7 @@ def test_config_unknown_field_and_path_traversal():
         "request_timeout_seconds": 5,
         "expected_peer_uid": 1000,
         "allowed_approver_uids": [0],
-        "dozeyguard_path": "/usr/libexec/dockerpilot-secure-broker/bin/dozeyguard",
+        "rmg_path": "/usr/libexec/dockerpilot-secure-broker/bin/rmg",
         "policy_path": "/etc/dockerpilot-secure-broker/policy.toml",
         "expected_binary_sha256": "a" * 64,
         "expected_policy_sha256": "b" * 64,
@@ -103,7 +103,7 @@ def test_config_unknown_field_and_path_traversal():
     with pytest.raises(BrokerError):
         BrokerConfig({**base, "docker_socket": "/var/run/docker.sock"})
     with pytest.raises(BrokerError):
-        BrokerConfig({**base, "dozeyguard_path": "/usr/../etc/passwd"})
+        BrokerConfig({**base, "rmg_path": "/usr/../etc/passwd"})
     with pytest.raises(BrokerError):
         BrokerConfig({**base, "allowed_operations": ["ping", "apply"]})
     canary_base = {
@@ -160,7 +160,7 @@ def test_integrity_hash_and_writable():
     from dockerpilot.secure_deploy_broker.errors import BrokerError
     from dockerpilot.secure_deploy_broker.integrity import assert_trusted_artifact, sha256_file
 
-    binary = BUNDLE / "usr/libexec/dockerpilot-secure-broker/bin/dozeyguard"
+    binary = BUNDLE / "usr/libexec/dockerpilot-secure-broker/bin/rmg"
     policy = BUNDLE / "etc/dockerpilot-secure-broker/policy.toml"
     good = sha256_file(binary)
     assert_trusted_artifact(binary, expected_sha256=good, require_executable=True)
@@ -179,7 +179,7 @@ def test_listen_fds_validation(monkeypatch, tmp_path):
     from dockerpilot.secure_deploy_broker.errors import BrokerError
     from dockerpilot.secure_deploy_broker.listen_fds import take_systemd_listen_fds
     from dockerpilot.secure_deploy_broker.server import BrokerRuntimeConfig, BrokerServer
-    from dockerpilot.secure_deploy_broker.verifier import resolve_broker_dozeyguard_config
+    from dockerpilot.secure_deploy_broker.verifier import resolve_broker_rmg_config
 
     monkeypatch.delenv("LISTEN_FDS", raising=False)
     monkeypatch.delenv("LISTEN_PID", raising=False)
@@ -197,17 +197,17 @@ def test_listen_fds_validation(monkeypatch, tmp_path):
     # socket_activation=true must refuse to bind when LISTEN_FDS is absent
     monkeypatch.delenv("LISTEN_FDS", raising=False)
     monkeypatch.delenv("LISTEN_PID", raising=False)
-    binary = BUNDLE / "usr/libexec/dockerpilot-secure-broker/bin/dozeyguard"
+    binary = BUNDLE / "usr/libexec/dockerpilot-secure-broker/bin/rmg"
     policy = BUNDLE / "etc/dockerpilot-secure-broker/policy.toml"
-    dg = resolve_broker_dozeyguard_config(executable=str(binary), policy_path=str(policy))
+    rmg = resolve_broker_rmg_config(executable=str(binary), policy_path=str(policy))
     cfg = BrokerRuntimeConfig(
         socket_path=str(tmp_path / "must-not-bind.sock"),
-        dozeyguard=dg,
+        rmg=rmg,
         socket_activation=True,
     )
     server = BrokerServer(
         cfg,
-        run_dozeyguard=None,
+        run_rmg=None,
         normalize_spec_to_compose=lambda *a, **k: None,
         plan_firewall_actions=lambda *a, **k: None,
     )
@@ -226,18 +226,18 @@ def test_socket_activation_via_existing_socket(tmp_path):
     from backend.secure_deploy.broker_client import BrokerClient
     from dockerpilot.secure_deploy_broker.integrity import sha256_file
     from dockerpilot.secure_deploy_broker.server import BrokerRuntimeConfig, BrokerServer
-    from dockerpilot.secure_deploy_broker.verifier import resolve_broker_dozeyguard_config
+    from dockerpilot.secure_deploy_broker.verifier import resolve_broker_rmg_config
 
     sock_path = tmp_path / "act.sock"
     listen = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listen.bind(str(sock_path))
     listen.listen(5)
-    binary = BUNDLE / "usr/libexec/dockerpilot-secure-broker/bin/dozeyguard"
+    binary = BUNDLE / "usr/libexec/dockerpilot-secure-broker/bin/rmg"
     policy = BUNDLE / "etc/dockerpilot-secure-broker/policy.toml"
-    dg = resolve_broker_dozeyguard_config(executable=str(binary), policy_path=str(policy))
+    rmg = resolve_broker_rmg_config(executable=str(binary), policy_path=str(policy))
     cfg = BrokerRuntimeConfig(
         socket_path=None,
-        dozeyguard=dg,
+        rmg=rmg,
         expected_peer_uid=os.getuid(),
         expected_binary_sha256=sha256_file(binary),
         expected_policy_sha256=sha256_file(policy),
@@ -245,7 +245,7 @@ def test_socket_activation_via_existing_socket(tmp_path):
     )
     server = BrokerServer(
         cfg,
-        run_dozeyguard=None,
+        run_rmg=None,
         normalize_spec_to_compose=normalize_spec_to_compose,
         plan_firewall_actions=plan_firewall_actions,
     )
@@ -271,7 +271,7 @@ def test_standalone_staging_socket_cleanup(tmp_path):
     from dockerpilot.secure_deploy_broker.server import build_canary_config, BrokerServer
     from dockerpilot.secure_deploy_broker.integrity import sha256_file
 
-    binary = BUNDLE / "usr/libexec/dockerpilot-secure-broker/bin/dozeyguard"
+    binary = BUNDLE / "usr/libexec/dockerpilot-secure-broker/bin/rmg"
     policy = BUNDLE / "etc/dockerpilot-secure-broker/policy.toml"
     sock = tmp_path / "standalone.sock"
     cfg = build_canary_config(
@@ -284,7 +284,7 @@ def test_standalone_staging_socket_cleanup(tmp_path):
     )
     server = BrokerServer(
         cfg,
-        run_dozeyguard=None,
+        run_rmg=None,
         normalize_spec_to_compose=normalize_spec_to_compose,
         plan_firewall_actions=plan_firewall_actions,
     )
@@ -404,7 +404,7 @@ def test_manifest_hashes():
 
     digest = hashlib.sha256((STAGING / "install-manifest.json").read_bytes()).hexdigest()
     assert digest == expected
-    assert manifest["dozeyguard_sha256"]
+    assert manifest["rmg_sha256"]
     assert manifest["policy_sha256"]
     assert set(manifest["allowed_operations"]) == {
         "ping",
@@ -560,7 +560,7 @@ def test_runtime_dir_umask_077_repair(tmp_path, monkeypatch):
         "expected_peer_user": "dockerpilot-extras",
         "allowed_approver_uids": [0],
         "socket_activation": True,
-        "dozeyguard_path": "/x",
+        "rmg_path": "/x",
         "policy_path": "/y",
         "expected_binary_sha256": "a" * 64,
         "expected_policy_sha256": "b" * 64,
@@ -696,22 +696,22 @@ def test_clear_staging_fail_closed(tmp_path, monkeypatch):
         builder.assert_staging_ready(staging)
 
 
-def test_resolve_dozeyguard_src(tmp_path, monkeypatch):
+def test_resolve_rmg_src(tmp_path, monkeypatch):
     sys.path.insert(0, str(ROOT / "tools" / "secure_deploy"))
     import build_root_broker_staging as builder
 
     fake_root = tmp_path / "repo"
     (fake_root / "components").mkdir(parents=True)
-    monkeypatch.delenv("DOZEYGUARD_SRC", raising=False)
-    with pytest.raises(SystemExit, match="dozeyguard source missing"):
-        builder.resolve_dozeyguard_src(fake_root)
-    dg = fake_root / "components" / "dozeyguard"
-    dg.mkdir()
-    assert builder.resolve_dozeyguard_src(fake_root) == dg.resolve()
+    monkeypatch.delenv("RMG_SRC", raising=False)
+    with pytest.raises(SystemExit, match="rmg source missing"):
+        builder.resolve_rmg_src(fake_root)
+    rmg = fake_root / "components" / "rmg"
+    rmg.mkdir()
+    assert builder.resolve_rmg_src(fake_root) == rmg.resolve()
     override = tmp_path / "alt"
     override.mkdir()
-    monkeypatch.setenv("DOZEYGUARD_SRC", str(override))
-    assert builder.resolve_dozeyguard_src(fake_root) == override.resolve()
+    monkeypatch.setenv("RMG_SRC", str(override))
+    assert builder.resolve_rmg_src(fake_root) == override.resolve()
 
 
 def test_generated_install_scripts_operator_and_backup(tmp_path, monkeypatch):
@@ -735,9 +735,9 @@ def test_generated_install_scripts_operator_and_backup(tmp_path, monkeypatch):
     assert "EXPECTED_MANIFEST_SHA" in rollback
     src = (ROOT / "tools" / "secure_deploy" / "build_root_broker_staging.py").read_text(encoding="utf-8")
     assert '"forbidden_gids"' not in src
-    assert 'Path("/home/dozey/dozeyguard")' not in src
-    assert 'repo_root.parent / "dozeyguard"' not in src
-    assert 'components" / "dozeyguard"' in src or "components/dozeyguard" in src
+    assert 'Path("/home/dozey/rmg")' not in src
+    assert 'repo_root.parent / "rmg"' not in src
+    assert 'components" / "rmg"' in src or "components/rmg" in src
 
 
 def test_clear_staging_probes_before_delete(tmp_path, monkeypatch):

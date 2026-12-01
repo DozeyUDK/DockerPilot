@@ -9,9 +9,9 @@ User=root
 Group=root
 # Socket mode 0660 root:dockerpilot-broker — Extras joins that group only.
 ExecStart=/usr/local/sbin/dockerpilot-secure-broker --socket /run/dockerpilot-secure-broker/broker.sock
-Environment=BROKER_DOZEYGUARD_BIN=/usr/local/lib/dockerpilot/dozeyguard
-Environment=BROKER_DOZEYGUARD_POLICY_PATH=/etc/dockerpilot/dozeyguard-policy.toml
-Environment=BROKER_DOZEYGUARD_POLICY_SHA256=REPLACE_WITH_POLICY_SHA256
+Environment=BROKER_RMG_BIN=/usr/local/lib/dockerpilot/rmg
+Environment=BROKER_RMG_POLICY_PATH=/etc/dockerpilot/rmg-policy.toml
+Environment=BROKER_RMG_POLICY_SHA256=REPLACE_WITH_POLICY_SHA256
 Restart=on-failure
 UMask=0077
 NoNewPrivileges=true

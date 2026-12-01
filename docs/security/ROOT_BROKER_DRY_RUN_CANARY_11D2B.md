@@ -16,11 +16,11 @@ Source: operator-run canary results as `dockerpilot-extras` against the live roo
 | `status` | `pass` |
 | `dry_run` | `true` |
 | `blocking_findings` | `0` |
-| `dozeyguard_exit_code` | `0` |
+| `rmg_exit_code` | `0` |
 | `broker_verification_sha256` | `536063e4f237c06292e2a67481ef80b6f926ce15dde190fe4c49e4c1952a3731` |
 | `plan_sha256` | `afbf4eefef11ed3b548ad6b271d4289b9d36835785ed2beecd3d8a4d8163b8cb` |
 
-Stages (all `ok=true`): `plan_schema`, `source_spec`, `plan_sha256`, `plan_ttl`, **`approval_binding`**, `spec_schema`, `spec_sha256`, `compose_recompute`, `dozeyguard_revalidate`, `firewall_recompute`
+Stages (all `ok=true`): `plan_schema`, `source_spec`, `plan_sha256`, `plan_ttl`, **`approval_binding`**, `spec_schema`, `spec_sha256`, `compose_recompute`, `rmg_revalidate`, `firewall_recompute`
 
 Dry-run digest includes `approval_binding`, so SHA ≠ verify_plan digest. Firewall: stage `firewall_recompute` only; no apply.
 

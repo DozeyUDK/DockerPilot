@@ -214,18 +214,18 @@ def test_builder_copies_approved_systemd_templates_verbatim(tmp_path):
     builder = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(builder)
 
-    fake_src = tmp_path / "fake-dozeyguard-src"
+    fake_src = tmp_path / "fake-rmg-src"
     fake_src.mkdir()
-    fake_bin = tmp_path / "dozeyguard"
+    fake_bin = tmp_path / "rmg"
     fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     fake_bin.chmod(0o755)
 
     old_staging = builder.STAGING
     old_bundle = builder.BUNDLE
-    old_build = builder.build_dozeyguard
+    old_build = builder.build_rmg
     builder.STAGING = tmp_path / "11d2a"
     builder.BUNDLE = builder.STAGING / "bundle"
-    builder.build_dozeyguard = lambda: (fake_bin, ROOT)
+    builder.build_rmg = lambda: (fake_bin, ROOT)
     try:
         builder.main()
         for unit in (
@@ -241,7 +241,7 @@ def test_builder_copies_approved_systemd_templates_verbatim(tmp_path):
     finally:
         builder.STAGING = old_staging
         builder.BUNDLE = old_bundle
-        builder.build_dozeyguard = old_build
+        builder.build_rmg = old_build
 
 
 def test_systemd_analyze_verify_production_templates_offline(tmp_path):

@@ -139,7 +139,7 @@
           "type": "string",
           "pattern": "^[a-f0-9]{64}$"
         },
-        "dozeyguard_exit_code": {
+        "rmg_exit_code": {
           "type": "integer",
           "enum": [
             0,

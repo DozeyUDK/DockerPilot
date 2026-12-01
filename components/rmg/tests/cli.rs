@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use tempfile::TempDir;
 
 fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_dozeyguard")
+    env!("CARGO_BIN_EXE_rmg")
 }
 
 fn fixture(name: &str) -> String {
@@ -337,7 +337,7 @@ fn json_contract_contains_hashes_and_stable_keys() {
     assert!(value["input"]["sha256"].as_str().unwrap().len() == 64);
     assert!(value["policy"]["sha256"].as_str().unwrap().len() == 64);
     assert!(value["result"]["result_sha256"].as_str().unwrap().len() == 64);
-    assert!(value["scanner"]["name"] == "dozeyguard");
+    assert!(value["scanner"]["name"] == "rmg");
 }
 
 fn minimal_compose_payload(pad_to: usize) -> Vec<u8> {
@@ -593,9 +593,8 @@ fn scan_json_with_policy(policy: &std::path::Path) -> std::process::Output {
 
 #[test]
 fn missing_policy_is_policy_error_without_path_contents() {
-    let output = scan_json_with_policy(std::path::Path::new(
-        "/nonexistent/dozeyguard-missing-policy.toml",
-    ));
+    let output =
+        scan_json_with_policy(std::path::Path::new("/nonexistent/rmg-missing-policy.toml"));
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8(output.stdout).unwrap();
     let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();

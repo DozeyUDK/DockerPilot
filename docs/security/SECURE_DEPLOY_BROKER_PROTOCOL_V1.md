@@ -51,5 +51,5 @@ authoritative UID.
 
 ## Trust
 
-Broker does **not** trust client-provided plan status, hashes, Dozeyguard results, or firewall plans.
-It revalidates using broker-owned Dozeyguard (`BROKER_DOZEYGUARD_*`), never Flask `DOZEYGUARD_*`.
+Broker does **not** trust client-provided plan status, hashes, RMG results, or firewall plans.
+It revalidates using broker-owned RMG (`BROKER_RMG_*`), never Flask `RMG_*`.

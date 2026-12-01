@@ -18,11 +18,7 @@ use crate::{DEFAULT_MAX_INPUT_BYTES, HARD_MAX_INPUT_BYTES, JSON_CONTRACT_VERSION
 const MAX_POLICY_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Parser)]
-#[command(
-    name = "dozeyguard",
-    version,
-    about = "Static Docker Compose policy gate"
-)]
+#[command(name = "rmg", version, about = "Static Docker Compose policy gate")]
 pub struct Cli {
     #[command(subcommand)]
     command: Commands,

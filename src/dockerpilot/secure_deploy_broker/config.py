@@ -27,7 +27,7 @@ ALLOWED_CONFIG_KEYS = frozenset(
         "request_timeout_seconds",
         "expected_peer_uid",
         "allowed_approver_uids",
-        "dozeyguard_path",
+        "rmg_path",
         "policy_path",
         "expected_binary_sha256",
         "expected_policy_sha256",
@@ -95,12 +95,12 @@ class BrokerConfig:
                 raise BrokerError("config_approver_uids", "allowed_approver_uids must be >= 0")
             approver_uids.add(uid)
         self.allowed_approver_uids: FrozenSet[int] = frozenset(approver_uids)
-        for key in ("dozeyguard_path", "policy_path", "schemas_root", "state_root"):
+        for key in ("rmg_path", "policy_path", "schemas_root", "state_root"):
             if key not in raw or not isinstance(raw[key], str) or not raw[key]:
                 raise BrokerError("config_path", f"{key} required")
             if ".." in Path(raw[key]).parts:
                 raise BrokerError("config_path_traversal", f"{key} path traversal rejected")
-        self.dozeyguard_path = str(Path(raw["dozeyguard_path"]))
+        self.rmg_path = str(Path(raw["rmg_path"]))
         self.policy_path = str(Path(raw["policy_path"]))
         self.schemas_root = str(Path(raw["schemas_root"]))
         self.state_root = str(Path(raw["state_root"]))

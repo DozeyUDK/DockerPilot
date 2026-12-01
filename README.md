@@ -45,7 +45,7 @@ flowchart TB
         direction LR
         Plan["Canonical plan and hash"]
         Broker["Root-owned broker<br/>independent verification"]
-        Guard["Trusted DozeyGuard<br/>and approval checks"]
+        Guard["Trusted RMG<br/>and approval checks"]
     end
 
     subgraph Targets["RUNTIME AND OUTPUTS"]
@@ -93,7 +93,7 @@ Related details: [MCP integration](docs/mcp.md), [DockerPilotExtras](DockerPilot
 A web application that can access the Docker daemon has substantial host authority. DockerPilot's Secure Deploy profile is designed to keep that authority out of the DockerPilotExtras control plane.
 
 - **Deterministic plans:** a deployment plan is canonicalized and identified by a SHA-256 hash. Security-relevant fields, including plan expiry, are covered by that hash.
-- **Independent revalidation:** the broker recomputes the plan identity, source-spec and Compose semantics, firewall plan, and DozeyGuard result. It does not trust a status or hash merely because Extras supplied it.
+- **Independent revalidation:** the broker recomputes the plan identity, source-spec and Compose semantics, firewall plan, and RMG result. It does not trust a status or hash merely because Extras supplied it.
 - **Broker-owned approval:** the broker creates and stores approval records itself. Approval is bound to one plan ID and hash; the control plane receives an approval ID, not authority-bearing approval JSON.
 - **Separate approver boundary:** a root-only Unix socket accepts approval requests. The broker derives the peer UID through Linux SO_PEERCRED and checks a root-owned allowlist.
 - **Closed execution path:** the broker exposes an allowlist of operations and a fixed canary workflow. It is not a generic root shell, arbitrary Docker API, or unrestricted Compose runner.
@@ -112,7 +112,7 @@ flowchart LR
 
     subgraph BrokerStage["ROOT-OWNED BROKER"]
         direction TB
-        Broker["Secure Deploy broker"] --> Verify["Recompute plan, Compose,<br/>firewall and DozeyGuard"]
+        Broker["Secure Deploy broker"] --> Verify["Recompute plan, Compose,<br/>firewall and RMG"]
         Verify --> Challenge["Create non-authorizing<br/>approval challenge"]
     end
 
@@ -157,7 +157,7 @@ See the [current broker threat model](docs/security/SECURE_DEPLOY_BROKER_THREAT_
 | **DockerPilotExtras** | Optional web workbench for environments, CI profiles, status, storage, and operations |
 | **MCP server** | Structured DockerPilot tools for AI clients; read-only by default |
 | **Secure Deploy broker** | Separate privileged boundary for the constrained, approved canary workflow |
-| **DozeyGuard** | Offline policy scanner for normalized Compose input; it does not call Docker or apply changes |
+| **RMG (Rust-based Migration Guard)** | Offline policy scanner for normalized Compose input; it does not call Docker or apply changes |
 
 DockerPilot can also generate CI pipeline configuration for GitHub Actions, GitLab CI, and Jenkins. It writes pipeline files; the external CI runner executes them.
 
@@ -189,7 +189,7 @@ To demonstrate the Secure Deploy verification path in a disposable test harness:
 bash demo/secure-deploy-demo.sh
 ~~~
 
-This runs selected regression tests against the real broker, plan, and approval code using temporary state and a fake DozeyGuard executable. It demonstrates broker revalidation, plan-tamper rejection, approval provenance checks, and expiry binding. It does **not** start a production broker, access the host Docker daemon, change firewall rules, read secrets, or deploy a container. It is a code-path demonstration, not a production installation.
+This runs selected regression tests against the real broker, plan, and approval code using temporary state and a fake RMG executable. It demonstrates broker revalidation, plan-tamper rejection, approval provenance checks, and expiry binding. It does **not** start a production broker, access the host Docker daemon, change firewall rules, read secrets, or deploy a container. It is a code-path demonstration, not a production installation.
 
 Codespaces forwards port 5000 privately by default. **bash demo/public.sh** only exposes the read-only demo; it refuses to make an interactive demo public. See [demo/README.md](demo/README.md) for isolation and lifecycle details.
 
@@ -287,7 +287,7 @@ Classic CLI deployment commands use the current process's Docker permissions and
 | [Environment Promotion](docs/guides/ENVIRONMENT_PROMOTION_GUIDE.md) | Current behavior and limits of dockerpilot promote |
 | [Sudo and Backup Permissions](docs/guides/SUDO_SETUP.md) | Scoped elevation and Docker permission boundaries |
 | [MCP Integration](docs/mcp.md) | MCP setup, configuration, and safety controls |
-| [DozeyGuard](components/dozeyguard/README.md) | Scanner role, JSON contract, build, and integration |
+| [RMG](components/rmg/README.md) | Scanner role, JSON contract, build, and integration |
 | [Release Process](docs/RELEASING.md) | Version synchronization, CI gates, and release policy |
 
 Security and implementation references:
