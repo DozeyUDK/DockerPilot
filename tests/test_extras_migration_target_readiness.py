@@ -115,7 +115,7 @@ def test_inspect_failure_and_cancel(ready):
 
 
 @pytest.mark.parametrize("target_id", ["local", "target"])
-@pytest.mark.parametrize("outcome", ["ready", "not_ready", "stop_failure", "keep_source", "preflight_ports", "preflight_arch", "preflight_error", "source_running", "source_restarted", "source_changed_after_copy", "source_stopped"])
+@pytest.mark.parametrize("outcome", ["ready", "not_ready", "stop_failure", "keep_source", "preflight_ports", "preflight_arch", "preflight_error", "source_running", "source_restarted", "source_changed_after_copy", "source_stopped", "source_shared_writer", "source_writer_after_copy"])
 def test_cutover_order(monkeypatch, target_id, outcome):
     events = []
     source_id = "d" * 64
@@ -177,7 +177,14 @@ def test_cutover_order(monkeypatch, target_id, outcome):
         resource._extract_container_config_from_inspect.return_value = {
             "mounts": [{"type": "volume", "name": "data-volume", "destination": "/data"}]
         }
+    resource._check_shared_volume_writers = Mock()
     resource._stopped_source_snapshot = Mock(return_value=("start", "finish", 0))
+    if outcome == "source_shared_writer":
+        resource._check_shared_volume_writers.side_effect = RuntimeError("potential active writer")
+    elif outcome == "source_writer_after_copy":
+        resource._check_shared_volume_writers.side_effect = [
+            None, None, RuntimeError("potential active writer")
+        ]
     if outcome == "source_running":
         resource._stopped_source_snapshot.side_effect = RuntimeError("Stop the source container")
     elif outcome == "source_restarted":
@@ -219,19 +226,19 @@ def test_cutover_order(monkeypatch, target_id, outcome):
         context.begin_finalization.assert_not_called()
         resource._migrate_mount_data_between_servers.assert_not_called()
         assert events == []
-    elif outcome in ("source_running", "source_restarted"):
+    elif outcome in ("source_running", "source_restarted", "source_shared_writer"):
         body, status = result
         assert status == 409
         assert body["code"] == "SOURCE_DATA_NOT_QUIESCENT"
         context.begin_finalization.assert_not_called()
         resource._migrate_mount_data_between_servers.assert_not_called()
         assert events == []
-        if outcome == "source_running":
+        if outcome in ("source_running", "source_shared_writer"):
             resource._export_remote_image.assert_not_called()
-    elif outcome == "source_changed_after_copy":
+    elif outcome in ("source_changed_after_copy", "source_writer_after_copy"):
         body, status = result
         assert status == 500
-        assert "Source lifecycle changed" in body["error"]
+        assert ("Source lifecycle changed" if outcome == "source_changed_after_copy" else "potential active writer") in body["error"]
         resource._migrate_mount_data_between_servers.assert_called_once()
         assert events == []
     elif outcome in ("ready", "source_stopped"):
