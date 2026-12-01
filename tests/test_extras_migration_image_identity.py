@@ -17,7 +17,7 @@ IMAGE = "sha256:" + "a" * 64
 OTHER = "sha256:" + "b" * 64
 SOURCE = {"id": "source"}
 TARGET = {"id": "target"}
-ATTRS = {"Image": IMAGE, "Config": {"Image": "mutable:latest"}}
+ATTRS = {"Id": "c" * 64, "Image": IMAGE, "Config": {"Image": "mutable:latest"}}
 
 
 @pytest.mark.parametrize("value", [None, "", "latest", "a" * 64, "sha256:abcd", "sha256:" + "g" * 64])
@@ -42,7 +42,7 @@ def test_identity_checked_before_finalization(monkeypatch, source_id, target_id,
     def remote(server, cmd, **kwargs):
         args = shlex.split(cmd)
         commands.append((server, args))
-        if args[0] == "inspect":
+        if args[:2] == ["container", "inspect"]:
             return json.dumps(ATTRS)
         if args[:2] == ["image", "inspect"]:
             return IMAGE if server == SOURCE else actual_id or ""

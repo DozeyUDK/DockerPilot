@@ -64,6 +64,13 @@ def _require_image_id(value):
     return value
 
 
+def _require_source_container_id(value):
+    """Only accept the full ID returned by the original source inspection."""
+    if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value):
+        raise ValueError("Source Docker did not return a full container ID.")
+    return value
+
+
 def _check_target_disk_space(target_server, file_size, execute_command, logger):
     """Reject known insufficient capacity; preserve best-effort probe failures."""
     try:
@@ -439,6 +446,7 @@ def create_migration_resource(
                 
                 container_config = None
                 image_tag = None
+                source_container_id = None
                 export_image_tag = None  # Tag used for export/import
                 
                 # Create export image tag early (needed for deployment config)
@@ -454,6 +462,8 @@ def create_migration_resource(
                         container = copy_source if copy_only else pilot.client.containers.get(container_name)
                         attrs = container.attrs
                         image_id = _require_image_id(attrs.get("Image"))
+                        if not copy_only:
+                            source_container_id = _require_source_container_id(attrs.get("Id"))
                         
                         # Extract image tag
                         image_tag = attrs.get('Config', {}).get('Image', '')
@@ -477,7 +487,7 @@ def create_migration_resource(
                         # Get container inspect output
                         inspect_output = execute_docker_command_via_ssh(
                             source_server,
-                            f"inspect {container_name} --format '{{{{json .}}}}'"
+                            shlex.join(["container", "inspect", "--format", "{{json .}}", container_name])
                         )
                         # Clean up inspect output - remove any trailing whitespace/newlines
                         inspect_output = inspect_output.strip()
@@ -494,6 +504,7 @@ def create_migration_resource(
                             raise Exception(f"Failed to parse container inspect output as JSON: {_redact_sensitive_text(e)}")
                         
                         image_id = _require_image_id(attrs.get('Image'))
+                        source_container_id = _require_source_container_id(attrs.get('Id'))
                         image_tag = attrs.get('Config', {}).get('Image') or image_id
                         
                         # Extract configuration from inspect output
@@ -1254,16 +1265,17 @@ def create_migration_resource(
                     update_progress('stopping_source', 95, 'Stopping source container...')
                     check_cancel()
                     try:
-                        if source_server_id == 'local':
-                            pilot.client.containers.get(container_name).stop()
-                        else:
-                            execute_docker_command_via_ssh(source_server, f"stop {container_name}")
+                        self._stop_original_source(
+                            source_server, source_container_id,
+                            local_client=pilot.client if source_server_id == 'local' else None,
+                        )
                     except Exception as e:
                         app.logger.warning("Failed to stop source container: %s", _safe_error_message(e))
                         message = "Target verified, but source stop could not be confirmed; manual inspection required."
                         update_progress('failed', 0, message)
                         return {'error': message, 'code': 'SOURCE_STOP_UNCONFIRMED',
-                                'created_container_id': created_container_id}, 500
+                                'created_container_id': created_container_id,
+                                'source_container_id': source_container_id}, 500
 
                 update_progress('completed', 100, f'Migration completed successfully! Container {container_name} is running on target server.')
 
@@ -1289,6 +1301,7 @@ def create_migration_resource(
                     'data_migration': migration_summary if include_data else None,
                     'created_container_id': created_container_id,
                     'target_health': target_health,
+                    'source_container_id': source_container_id,
                 }
                 
             except Exception as e:
@@ -1571,6 +1584,44 @@ def create_migration_resource(
         def _open_ssh_client_for_transfer(self, server_config):
             """Open a strictly verified SSH client for SFTP transfers."""
             return open_ssh_client_for_transfer(server_config)
+
+        def _stop_original_source(self, server, source_id, *, local_client=None):
+            """Stop only the originally inspected container; verify the result."""
+            source_id = _require_source_container_id(source_id)
+
+            def verify_identity(snapshot):
+                if not isinstance(snapshot, dict) or snapshot.get("Id") != source_id:
+                    raise RuntimeError("Source container identity changed; refusing stop.")
+
+            def verify_stopped(snapshot):
+                verify_identity(snapshot)
+                state = snapshot.get("State")
+                if (not isinstance(state, dict) or state.get("Running") is not False
+                        or state.get("Restarting") is not False
+                        or state.get("Status") not in ("exited", "created")):
+                    raise RuntimeError("Original source container stop not confirmed.")
+
+            if local_client is not None:
+                original = local_client.containers.get(source_id)
+                verify_identity(original.attrs)
+                if original.id != source_id:
+                    raise RuntimeError("Source container identity changed; refusing stop.")
+                original.stop()
+                original.reload()
+                verify_stopped(original.attrs)
+                return
+
+            inspect_format = '{"Id":{{json .Id}},"State":{{json .State}}}'
+            inspect_command = shlex.join([
+                "container", "inspect", "--format", inspect_format, source_id
+            ])
+
+            def inspect_original():
+                return json.loads(execute_docker_command_via_ssh(server, inspect_command))
+
+            verify_identity(inspect_original())
+            execute_docker_command_via_ssh(server, shlex.join(["container", "stop", source_id]))
+            verify_stopped(inspect_original())
 
         def _wait_for_target_ready(self, target, container_id, image_id, check_cancel,
                                    *, timeout=120, interval=2):
