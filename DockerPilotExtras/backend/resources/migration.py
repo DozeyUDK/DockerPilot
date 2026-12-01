@@ -20,7 +20,7 @@ import uuid
 from backend.security import redact_sensitive_text as _redact_sensitive_text
 from backend.security import safe_error_message as _safe_error_message
 from backend.services.migration_runner import MigrationRunner, MigrationSpec
-from backend.services.migration_recovery import MigrationRecovery
+from backend.services.migration_recovery import MigrationRecovery, RecoveryJournal, RecoveryJournalError
 
 
 _MAX_SAFE_ERROR_LENGTH = 500
@@ -149,6 +149,7 @@ def create_migration_resource(
     execute_shell_script_via_ssh=None,
     open_ssh_client_for_transfer=None,
     infer_port_mapping_for_host_network,
+    recovery_journal_dir=None,
 ):
     """Return the container migration resource class with injected dependencies."""
 
@@ -382,8 +383,20 @@ def create_migration_resource(
 
         def execute_migration(self, data, *, operation_context=None):
             """Return bounded recovery observations on unsuccessful operations."""
-            recovery = MigrationRecovery()
+            journal = None
+            if recovery_journal_dir is not None:
+                journal = RecoveryJournal(
+                    recovery_journal_dir, data.get("source_server_id", "local"),
+                    data.get("target_server_id"),
+                )
+            recovery = MigrationRecovery(journal)
             result = self._execute_migration(data, operation_context=operation_context, recovery=recovery)
+            try:
+                recovery.finish(success=isinstance(result, dict) and result.get("success") is True)
+            except RecoveryJournalError:
+                app.logger.error("Could not finalize migration recovery journal.")
+                result = ({"error": "Could not finalize migration recovery journal; manual inspection required.",
+                           "code": "RECOVERY_JOURNAL_FAILED"}, 500)
             if isinstance(result, tuple) and len(result) >= 2 and result[1] >= 400:
                 report = recovery.report()
                 if report is not None:
