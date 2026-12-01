@@ -7,9 +7,12 @@ import hashlib
 import io
 import json
 import os
+import posixpath
 import re
 import shlex
 import subprocess
+import stat
+import tempfile
 import uuid
 
 from backend.security import redact_sensitive_text as _redact_sensitive_text
@@ -575,9 +578,7 @@ def create_migration_resource(
                 # export_image_tag was already created earlier (before saving deployment config)
                 if source_server_id == 'local':
                     # Export image locally
-                    import tempfile
-                    image_export_path = tempfile.NamedTemporaryFile(delete=False, suffix='.tar')
-                    image_export_path.close()
+                    image_export_path = self._new_local_archive()
                     
                     try:
                         # Get the image object
@@ -594,9 +595,9 @@ def create_migration_resource(
 
                         # Save image to tar using image ID (more reliable than tag)
                         # But also include the tag so it's preserved
-                        app.logger.info(f"Saving image {export_image_tag} (ID: {image_id}) to {image_export_path.name}...")
+                        app.logger.info(f"Saving image {export_image_tag} (ID: {image_id}) to {image_export_path}...")
                         result = subprocess.run(
-                            ['docker', 'save', '-o', image_export_path.name, export_image_tag],
+                            ['docker', 'save', '-o', image_export_path, export_image_tag],
                             capture_output=True,
                             text=True,
                             timeout=300
@@ -611,7 +612,7 @@ def create_migration_resource(
                             # Try with image ID as fallback
                             app.logger.info(f"Trying docker save with image ID as fallback...")
                             result = subprocess.run(
-                                ['docker', 'save', '-o', image_export_path.name, image_id],
+                                ['docker', 'save', '-o', image_export_path, image_id],
                                 capture_output=True,
                                 text=True,
                                 timeout=300
@@ -620,24 +621,22 @@ def create_migration_resource(
                                 raise Exception(f"Failed to save image: {result.stderr}")
                             app.logger.warning(f"Saved using image ID instead of tag. Tag may not be preserved.")
                         
-                        if os.path.getsize(image_export_path.name) == 0:
+                        self._seal_local_archive(image_export_path)
+                        if os.path.getsize(image_export_path) == 0:
                             raise RuntimeError("Source image archive is empty.")
                         expected_image_sha256 = self._archive_sha256(
-                            None, image_export_path.name, check_cancel
+                            None, image_export_path, check_cancel
                         )
-                        app.logger.info(f"Image saved successfully. File size: {os.path.getsize(image_export_path.name)} bytes")
+                        app.logger.info(f"Image saved successfully. File size: {os.path.getsize(image_export_path)} bytes")
                     except Exception as e:
                         error_msg = f'Failed to export image: {_redact_sensitive_text(e)}'
                         app.logger.error("Migration error during local image export: %s", _safe_error_message(e))
-                        if image_export_path and os.path.exists(image_export_path.name):
-                            os.unlink(image_export_path.name)
+                        self._cleanup_local_archive(image_export_path)
                         update_progress('failed', 0, error_msg)
                         return {'error': error_msg}, 500
                 else:
                     # Export image from remote server
-                    import tempfile
-                    image_export_path = tempfile.NamedTemporaryFile(delete=False, suffix='.tar')
-                    image_export_path.close()
+                    image_export_path = self._new_local_archive()
                     
                     try:
                         # export_image_tag is already defined above
@@ -671,14 +670,13 @@ def create_migration_resource(
                                     last_download_logged_percent = current_bucket
                         
                         expected_image_sha256 = self._export_remote_image(
-                            source_server, export_image_tag, image_export_path.name,
+                            source_server, export_image_tag, image_export_path,
                             download_progress, check_cancel,
                         )
                     except Exception as e:
                         error_msg = f'Failed to export image from remote: {_redact_sensitive_text(e)}'
                         app.logger.error("Migration error during remote image export: %s", _safe_error_message(e))
-                        if image_export_path and os.path.exists(image_export_path.name):
-                            os.unlink(image_export_path.name)
+                        self._cleanup_local_archive(image_export_path)
                         update_progress('failed', 0, error_msg)
                         return {'error': error_msg}, 500
                 
@@ -686,11 +684,11 @@ def create_migration_resource(
                 try:
                     if target_server_id == 'local':
                         update_progress('loading', 70, 'Loading image on local server...')
-                        if self._archive_sha256(None, image_export_path.name, check_cancel) != expected_image_sha256:
+                        if self._archive_sha256(None, image_export_path, check_cancel) != expected_image_sha256:
                             raise RuntimeError("Image archive SHA-256 mismatch before load.")
                         check_cancel()
                         result = subprocess.run(
-                            ['docker', 'load', '-i', image_export_path.name],
+                            ['docker', 'load', '-i', image_export_path],
                             capture_output=True, text=True, timeout=300
                         )
                         if result.returncode != 0:
@@ -718,7 +716,7 @@ def create_migration_resource(
                                     last_logged_percent = int(percent) // 10
                         
                         self._load_remote_image(
-                            target_server, image_export_path.name, upload_progress,
+                            target_server, image_export_path, upload_progress,
                             check_cancel, update_progress, expected_sha256=expected_image_sha256,
                         )
 
@@ -740,8 +738,7 @@ def create_migration_resource(
                     update_progress('failed', 0, error_msg)
                     return {'error': error_msg}, 500
                 finally:
-                    if os.path.exists(image_export_path.name):
-                        os.unlink(image_export_path.name)
+                    self._cleanup_local_archive(image_export_path)
 
                 if copy_only:
                     return self._create_stopped_copy(
@@ -1578,16 +1575,107 @@ def create_migration_resource(
                 raise RuntimeError("Docker image ID mismatch; refusing migration.")
             return expected_id
 
+        def _new_local_archive(self):
+            # Windows inherits the ACL of the user's temporary directory.
+            directory = tempfile.mkdtemp(prefix="dockerpilot-archive-")
+            path = os.path.join(directory, "archive.tar")
+            try:
+                if os.name == "posix":
+                    os.chmod(directory, 0o700)
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                             | getattr(os, "O_BINARY", 0), 0o600)
+                try:
+                    if os.name == "posix":
+                        os.fchmod(fd, 0o600)
+                finally:
+                    os.close(fd)
+                return path
+            except Exception:
+                self._cleanup_local_archive(path)
+                raise
+
+        def _open_local_archive(self, path):
+            """Reject links/reparse points and nonregular inputs on both platforms."""
+            def require_regular(info):
+                if (not stat.S_ISREG(info.st_mode)
+                        or getattr(info, "st_file_attributes", 0)
+                        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+                    raise RuntimeError("Archive is not a regular file.")
+
+            before = os.lstat(path)
+            require_regular(before)
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+            try:
+                opened = os.fstat(fd)
+                require_regular(opened)
+                after = os.lstat(path)
+                require_regular(after)
+                if not os.path.samestat(before, opened) or not os.path.samestat(after, opened):
+                    raise RuntimeError("Archive changed during open.")
+                return fd
+            except Exception:
+                os.close(fd)
+                raise
+
+        def _cleanup_local_archive(self, path):
+            if not path:
+                return
+            for remove, item in ((os.unlink, path), (os.rmdir, os.path.dirname(path))):
+                try:
+                    remove(item)
+                except FileNotFoundError:
+                    pass
+                except Exception as exc:
+                    app.logger.warning("Could not clean local archive: %s", _safe_error_message(exc))
+
+        def _seal_local_archive(self, path):
+            fd = self._open_local_archive(path)
+            try:
+                if os.name == "posix":
+                    os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+
+        def _new_remote_archive(self, server, purpose):
+            directory = f"/tmp/dockerpilot-{purpose}-{uuid.uuid4().hex}"
+            path = directory + "/archive.tar"
+            # mkdir must succeed exclusively: never clean up a pre-existing directory.
+            execute_command_via_ssh(server, f"mkdir -m 700 -- {shlex.quote(directory)}")
+            try:
+                execute_command_via_ssh(server, f"install -m 600 -- /dev/null {shlex.quote(path)}")
+                return path
+            except Exception:
+                self._cleanup_remote_archive(server, path)
+                raise
+
+        def _seal_remote_archive(self, server, path):
+            quoted = shlex.quote(path)
+            execute_shell_script_via_ssh(
+                server, f"test ! -L {quoted} && test -f {quoted} && chmod 600 -- {quoted}"
+            )
+
+        def _cleanup_remote_archive(self, server, path):
+            for command in (
+                f"rm -f -- {shlex.quote(path)}",
+                f"rmdir -- {shlex.quote(posixpath.dirname(path))}",
+            ):
+                try:
+                    execute_command_via_ssh(server, command)
+                except Exception as exc:
+                    app.logger.warning("Could not clean remote archive: %s", _safe_error_message(exc))
+
         def _export_remote_image(self, server_config, image_tag, local_path,
                                  progress_callback, check_cancel):
             """Remove the operation-owned remote archive even on failure."""
-            remote_path = f"/tmp/dockerpilot-export-{uuid.uuid4().hex}.tar"
             check_cancel()
+            remote_path = self._new_remote_archive(server_config, "export")
             try:
                 execute_docker_command_via_ssh(
                     server_config, f"save -o {remote_path} {shlex.quote(image_tag)}"
                 )
                 check_cancel()
+                self._seal_remote_archive(server_config, remote_path)
                 expected_sha256 = self._archive_sha256(server_config, remote_path, check_cancel)
                 self._download_file_from_server(
                     server_config, remote_path, local_path, progress_callback
@@ -1598,13 +1686,7 @@ def create_migration_resource(
                     raise RuntimeError("Image archive SHA-256 mismatch after download.")
                 return expected_sha256
             finally:
-                try:
-                    execute_command_via_ssh(
-                        server_config, f"rm -f {shlex.quote(remote_path)}"
-                    )
-                except Exception as exc:
-                    app.logger.warning("Could not clean remote export: %s",
-                                       _safe_error_message(exc))
+                self._cleanup_remote_archive(server_config, remote_path)
 
         def _load_remote_image(self, server_config, local_path, progress_callback,
                                check_cancel, update_progress, *, expected_sha256):
@@ -1620,15 +1702,6 @@ def create_migration_resource(
             _check_target_disk_space(
                 server_config, file_size, execute_command_via_ssh, app.logger
             )
-            remote_path = f"/tmp/dockerpilot-import-{uuid.uuid4().hex}.tar"
-            probe_path = remote_path + ".test"
-
-            def cleanup(path):
-                try:
-                    execute_command_via_ssh(server_config, f"rm -f {shlex.quote(path)}")
-                except Exception as exc:
-                    app.logger.warning("Could not clean remote import: %s", _safe_error_message(exc))
-
             def close(connection):
                 try:
                     connection.close()
@@ -1636,16 +1709,7 @@ def create_migration_resource(
                     app.logger.warning("Could not close transfer connection: %s", _safe_error_message(exc))
 
             check_cancel()
-            try:
-                execute_command_via_ssh(server_config, f"touch {shlex.quote(probe_path)}")
-            except Exception as exc:
-                raise RuntimeError(
-                    f"Cannot write to /tmp directory on target server: {_redact_sensitive_text(exc)}"
-                ) from exc
-            finally:
-                cleanup(probe_path)
-
-            archive_attempted = False
+            remote_path = self._new_remote_archive(server_config, "import")
             try:
                 check_cancel()
                 ssh = self._open_ssh_client_for_transfer(server_config)
@@ -1653,7 +1717,6 @@ def create_migration_resource(
                     sftp = ssh.open_sftp()
                     try:
                         check_cancel()
-                        archive_attempted = True
                         sftp.put(local_path, remote_path, callback=progress_callback)
                         remote_size = sftp.stat(remote_path).st_size
                         if remote_size != file_size:
@@ -1664,6 +1727,7 @@ def create_migration_resource(
                         close(sftp)
                 finally:
                     close(ssh)
+                self._seal_remote_archive(server_config, remote_path)
                 update_progress('loading', 70, 'Loading image on target server...')
                 if self._archive_sha256(server_config, remote_path, check_cancel) != expected_sha256:
                     raise RuntimeError("Image archive SHA-256 mismatch before load.")
@@ -1672,8 +1736,7 @@ def create_migration_resource(
                     server_config, f"load -i {remote_path}", return_stderr=True
                 )
             finally:
-                if archive_attempted:
-                    cleanup(remote_path)
+                self._cleanup_remote_archive(server_config, remote_path)
 
         def _download_file_from_server(self, server_config, remote_path: str, local_path: str, progress_callback=None):
             """Download file from remote server via SFTP."""
@@ -1772,7 +1835,10 @@ def create_migration_resource(
             check_cancel()
             if server is None or server.get("id") == "local":
                 digest = hashlib.sha256()
-                with open(path, "rb") as stream:
+                fd = self._open_local_archive(path)
+                with os.fdopen(fd, "rb") as stream:
+                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                        raise RuntimeError("Archive is not a regular file.")
                     for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                         check_cancel()
                         digest.update(chunk)
@@ -1799,7 +1865,6 @@ def create_migration_resource(
         ):
             """Migrate mount data (bind mounts + named volumes) from source to target server."""
             import shlex
-            import tempfile
     
             summary = {
                 'migrated': [],
@@ -1958,15 +2023,9 @@ def create_migration_resource(
     
                     return _callback
     
-                archive_id = uuid.uuid4().hex
-                local_archive = tempfile.NamedTemporaryFile(delete=False, suffix=".tar")
-                local_archive_path = local_archive.name
-                local_archive.close()
-
-                source_remote_archive = f"/tmp/dockerpilot-mount-source-{archive_id}.tar"
-                target_remote_archive = f"/tmp/dockerpilot-mount-target-{archive_id}.tar"
-                source_attempted = False
-                target_attempted = False
+                local_archive_path = self._new_local_archive()
+                source_remote_archive = None
+                target_remote_archive = None
                 archive_size_bytes = 0
 
                 try:
@@ -1979,9 +2038,8 @@ def create_migration_resource(
                     if source_server is None:
                         source_archive_path = local_archive_path
                     else:
+                        source_remote_archive = self._new_remote_archive(source_server, "mount-source")
                         source_archive_path = source_remote_archive
-    
-                    source_attempted = source_server is not None
                     if mount_type == 'bind':
                         src_q = shlex.quote(mount_source)
                         archive_q = shlex.quote(source_archive_path)
@@ -2017,6 +2075,10 @@ def create_migration_resource(
                         )
                         execute_shell_script_via_ssh(source_server, create_cmd)
     
+                    if source_remote_archive:
+                        self._seal_remote_archive(source_server, source_remote_archive)
+                    else:
+                        self._seal_local_archive(local_archive_path)
                     expected_sha256 = self._archive_sha256(
                         source_server, source_archive_path, check_cancel
                     )
@@ -2055,13 +2117,13 @@ def create_migration_resource(
                             min(stage_progress + 2, 89),
                             f"[{idx}/{total}] Uploading mount archive to target server..."
                         )
+                        target_remote_archive = self._new_remote_archive(target_server, "mount-target")
                         target_archive_path = target_remote_archive
                         upload_callback = make_transfer_callback(
                             "Uploading mount archive to target server",
                             min(stage_progress + 2, 89),
                             2,
                         )
-                        target_attempted = True
                         self._upload_file_to_server(
                             target_server,
                             local_archive_path,
@@ -2069,6 +2131,8 @@ def create_migration_resource(
                             progress_callback=upload_callback,
                         )
     
+                    if target_remote_archive:
+                        self._seal_remote_archive(target_server, target_remote_archive)
                     # Recheck just before writing, in case the target changed.
                     check_cancel()
                     self._check_migration_mount_targets(target_server, [mount])
@@ -2125,21 +2189,11 @@ def create_migration_resource(
                         'archive_size_bytes': archive_size_bytes,
                     })
                 finally:
-                    try:
-                        os.unlink(local_archive_path)
-                    except FileNotFoundError:
-                        pass
-                    except Exception as exc:
-                        app.logger.warning("Could not clean local mount archive: %s", _safe_error_message(exc))
-                    for server, path, attempted in (
-                        (source_server, source_remote_archive, source_attempted),
-                        (target_server, target_remote_archive, target_attempted),
-                    ):
-                        if attempted:
-                            try:
-                                execute_command_via_ssh(server, f"rm -f {shlex.quote(path)}")
-                            except Exception as exc:
-                                app.logger.warning("Could not clean remote mount archive: %s", _safe_error_message(exc))
+                    self._cleanup_local_archive(local_archive_path)
+                    if source_remote_archive:
+                        self._cleanup_remote_archive(source_server, source_remote_archive)
+                    if target_remote_archive:
+                        self._cleanup_remote_archive(target_server, target_remote_archive)
             summary['total_migrated'] = len(summary['migrated'])
             summary['total_skipped'] = len(summary['skipped'])
             return summary

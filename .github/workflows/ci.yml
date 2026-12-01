@@ -91,7 +91,7 @@ jobs:
 
     - name: Run smoke tests
       run: |
-        pytest tests/test_cli_parser.py tests/test_cli_tui.py tests/test_tui_runtime.py tests/test_main.py tests/test_build_fallback.py tests/test_cli_handlers.py
+        pytest tests/test_cli_parser.py tests/test_cli_tui.py tests/test_tui_runtime.py tests/test_main.py tests/test_build_fallback.py tests/test_cli_handlers.py tests/test_migration_archive_portability.py
 
   extras-tests:
     runs-on: ubuntu-latest

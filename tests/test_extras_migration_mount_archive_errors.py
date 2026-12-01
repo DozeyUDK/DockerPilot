@@ -37,6 +37,7 @@ def migration():
         side_effect=lambda server, remote, local, **kw: Path(local).write_bytes(b"archive"))
     resource._upload_file_to_server = Mock()
     resource._require_source_volume = Mock()
+    resource._seal_remote_archive = Mock()
     resource._archive_sha256 = Mock(return_value="a" * 64)
     return resource, shell, command
 
@@ -65,16 +66,16 @@ def test_remote_archive_cleanup(migration, failure):
     source_path = next(token.split("=", 1)[1].rstrip(";") for token in
                        shlex.split(shell.call_args_list[0].args[1]) if token.startswith("archive="))
     assert source_path.startswith("/tmp/dockerpilot-mount-source-")
-    command.assert_any_call(SOURCE, f"rm -f {source_path}")
+    command.assert_any_call(SOURCE, f"rm -f -- {source_path}")
     if failure not in ("archive", "download", "empty"):
         upload = resource._upload_file_to_server.call_args.args
         assert upload[2].startswith("/tmp/dockerpilot-mount-target-")
         assert upload[2] != source_path
-        command.assert_any_call(TARGET, f"rm -f {upload[2]}")
+        command.assert_any_call(TARGET, f"rm -f -- {upload[2]}")
         assert not Path(upload[1]).exists()
     else:
         resource._upload_file_to_server.assert_not_called()
-        assert command.call_count == 1
+        assert command.call_count == 4
     if failure not in (None, "restore"):
         assert shell.call_count == 1
 
@@ -118,8 +119,8 @@ def test_bind_restore_failure_not_retried(migration):
 def test_cleanup_failure_preserves_archive_error(migration, caplog):
     resource, shell, command = migration
     shell.side_effect = RuntimeError("archive failed")
-    command.side_effect = OSError("cleanup failed")
+    command.side_effect = lambda server, cmd: (_ for _ in ()).throw(OSError("cleanup failed")) if cmd.startswith("rm ") else ""
     with pytest.raises(RuntimeError, match="archive failed"):
         resource._migrate_mount_data_between_servers(
             "demo", {"mounts": [VOLUME]}, SOURCE, TARGET, Mock(), Mock())
-    assert "Could not clean remote mount archive" in caplog.text
+    assert "Could not clean remote archive" in caplog.text
