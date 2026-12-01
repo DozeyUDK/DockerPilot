@@ -118,11 +118,17 @@ def test_inspect_failure_and_cancel(ready):
 @pytest.mark.parametrize("outcome", ["ready", "not_ready", "stop_failure", "keep_source"])
 def test_cutover_order(monkeypatch, target_id, outcome):
     events = []
-    attrs = {"Image": IMAGE, "Config": {"Image": "test:latest"}}
+    source_id = "d" * 64
+    attrs = {"Id": source_id, "Image": IMAGE, "Config": {"Image": "test:latest"}}
     def remote(server, command, **kwargs):
         args = shlex.split(command)
-        if args[0] == "inspect":
-            return json.dumps(attrs)
+        if args[:2] == ["container", "inspect"]:
+            if args[-1] == "demo":
+                return json.dumps(attrs)
+            assert args[-1] == source_id
+            return json.dumps({"Id": source_id, "State": {
+                "Running": False, "Restarting": False, "Status": "exited"
+            }})
         if args[0] == "ps":
             return ""
         if args[:2] == ["image", "inspect"]:
@@ -132,7 +138,8 @@ def test_cutover_order(monkeypatch, target_id, outcome):
         if args[0] == "run":
             events.append("run")
             return CID
-        if args[0] == "stop":
+        if args[:2] == ["container", "stop"]:
+            assert args[-1] == source_id
             events.append("stop")
             if outcome == "stop_failure":
                 raise OSError("connection lost")

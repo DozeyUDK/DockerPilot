@@ -105,7 +105,7 @@ def test_remote_inspect_parse_failure_redacts_secrets_from_logs_and_command_desc
 
     # The operator-facing command description remains an inspect invocation;
     # the returned inspect payload must not be interpolated into it.
-    assert commands == ["inspect demo-service --format '{{json .}}'"]
+    assert commands == ["container inspect --format '{{json .}}' demo-service"]
     assert all(secret not in commands[0] for secret in (password, token, unique_secret))
 
     logged = caplog.text
@@ -135,7 +135,7 @@ def test_remote_inspect_execution_error_redacts_any_env_assignment_in_command_te
 
     assert status == 500
     assert "Failed to get container from source server" in body["error"]
-    assert commands == ["inspect demo-service --format '{{json .}}'"]
+    assert commands == ["container inspect --format '{{json .}}' demo-service"]
 
     # `-e` and `--env` carry credentials by value, even for arbitrary variable
     # names.  Neither a log record nor an API-safe error may disclose them.

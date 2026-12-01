@@ -16,7 +16,7 @@ from backend.resources import migration
 IMAGE = "sha256:" + "a" * 64
 SOURCE = {"id": "source"}
 TARGET = {"id": "target"}
-ATTRS = {"Image": IMAGE, "Config": {"Image": "mutable:latest"}}
+ATTRS = {"Id": "c" * 64, "Image": IMAGE, "Config": {"Image": "mutable:latest"}}
 
 
 @pytest.mark.parametrize("target_id", ["local", "target"])
@@ -30,7 +30,7 @@ def test_existing_target_never_modified(monkeypatch, target_id, phase, include_d
         nonlocal inventory_count
         args = shlex.split(cmd)
         commands.append((server, args))
-        if args[0] == "inspect":
+        if args[:2] == ["container", "inspect"]:
             return json.dumps(ATTRS)
         if args[0] == "ps":
             inventory_count += 1
