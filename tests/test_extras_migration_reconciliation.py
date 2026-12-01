@@ -249,3 +249,26 @@ def test_v2_missing_engine_is_unreadable(saved):
     path.write_text(json.dumps(body))
     with pytest.raises(RecoveryJournalError):
         read_journal(saved.directory, saved.id)
+
+
+@pytest.mark.parametrize("source_id", ["source-engine", "target-engine", None])
+def test_v3_journal_reading_and_target_verification(tmp_path, source_id):
+    journal = RecoveryJournal(tmp_path / "recovery", "source", "target")
+    ledger = MigrationRecovery(journal)
+    ledger.bind_target_engine(lambda: "target-engine")
+    ledger.bind_source_engine(lambda: "source-engine")
+    ledger.record("volume", "data", "attempted")
+    path = journal.directory / (journal.id + ".json")
+    payload = json.loads(path.read_text())
+    payload["source_engine_id"] = source_id
+    path.write_text(json.dumps(payload))
+    if source_id != "source-engine":
+        with pytest.raises(RecoveryJournalError):
+            read_journal(journal.directory, journal.id)
+        return
+    data = read_journal(journal.directory, journal.id)
+    assert data["source_engine_id"] == "source-engine"
+    docker = Mock(side_effect=["target-engine", "data", "target-engine"])
+    report = reconcile_journal(data, lambda: {"servers": [{"id": "target"}]}, docker, Mock())
+    assert report["target_identity_verified"] is True
+    assert report["observations"][0]["presence"] == "present"

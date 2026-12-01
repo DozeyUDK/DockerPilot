@@ -246,3 +246,49 @@ def test_unavailable_engine_blocks_next_mutation(tmp_path):
     with pytest.raises(RecoveryJournalError, match="Could not verify"):
         ledger.record("volume", "data", "attempted")
     assert ledger.report() is None
+
+
+def test_source_binding_persists_both_engine_ids_and_blocks_rebind(tmp_path):
+    import json
+    from unittest.mock import Mock
+    from backend.services.migration_recovery import RecoveryJournal, RecoveryJournalError
+    journal = RecoveryJournal(tmp_path / "recovery", "source", "target")
+    ledger = MigrationRecovery(journal)
+    ledger.bind_target_engine(lambda: "target-engine")
+    source = Mock(side_effect=["source-engine", "source-engine", "different-engine"])
+    ledger.bind_source_engine(source)
+    ledger.record("image", "sha256:" + "a" * 64, "attempted")
+    with pytest.raises(RecoveryJournalError, match="Source Docker engine changed"):
+        ledger.record("volume", "data", "attempted")
+    ledger.finish(success=False)
+    data = json.loads((journal.directory / (journal.id + ".json")).read_text())
+    assert data["schema_version"] == 3
+    assert data["source_engine_id"] == "source-engine"
+    assert data["target_engine_id"] == "target-engine"
+    assert len(data["recovery"]["resources"]) == 1
+    with pytest.raises(RecoveryJournalError, match="already bound"):
+        ledger.bind_source_engine(lambda: "other-engine")
+
+
+@pytest.mark.parametrize("source_id,expected,message", [
+    ("target-engine", None, "distinct Docker engines"),
+    ("source-engine", "different-engine", "Source Docker engine changed"),
+    ("", None, "verify Docker engine"),
+])
+def test_source_binding_rejects_ambiguous_engines(tmp_path, source_id, expected, message):
+    from backend.services.migration_recovery import RecoveryJournal, RecoveryJournalError
+    ledger = MigrationRecovery(RecoveryJournal(tmp_path / "recovery", "source", "target"))
+    ledger.bind_target_engine(lambda: "target-engine")
+    with pytest.raises(RecoveryJournalError, match=message):
+        ledger.bind_source_engine(lambda: source_id, expected=expected)
+
+
+def test_source_probe_failure_blocks_record(tmp_path):
+    from unittest.mock import Mock
+    from backend.services.migration_recovery import RecoveryJournal, RecoveryJournalError
+    ledger = MigrationRecovery(RecoveryJournal(tmp_path / "recovery", "source", "target"))
+    ledger.bind_target_engine(lambda: "target-engine")
+    ledger.bind_source_engine(Mock(side_effect=["source-engine", OSError("offline")]))
+    with pytest.raises(RecoveryJournalError, match="verify source Docker engine"):
+        ledger.record("volume", "data", "attempted")
+    assert ledger.report() is None

@@ -677,3 +677,11 @@ on a mismatched engine and discards observations if the engine changes during
 the scan. Version 1 journals remain readable with unverified target identity.
 These are observation-based checks, not atomic engine locks; an engine ID
 does not authenticate a host or establish resource ownership.
+
+New production journals use schema v3, pinning distinct source and target
+Docker Engine IDs. Local Docker SDK and CLI must report the same engine ID.
+The executor rechecks engine identity at export, mount-transfer, target
+mutation and cutover checkpoints. Older v1 and v2 journals remain readable;
+reconciliation is still a read-only observation of the target, not a source
+ownership proof. These checks are not atomic locks and cannot detect a
+transient engine switch between observations.

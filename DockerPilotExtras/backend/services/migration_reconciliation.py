@@ -44,7 +44,7 @@ def read_journal(directory, journal_id):
         raise RecoveryJournalError("Recovery journal too large.")
     data = json.loads(raw)
     if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
-            or data["schema_version"] not in (1, 2) or data.get("journal_id") != journal_id
+            or data["schema_version"] not in (1, 2, 3) or data.get("journal_id") != journal_id
             or data.get("status") not in ("in_progress", "failed", "completed")):
         raise RecoveryJournalError("Invalid recovery journal.")
     report = safe_recovery_report(data.get("recovery"))
@@ -55,8 +55,12 @@ def read_journal(directory, journal_id):
     result = {"journal_id": journal_id, "status": data["status"],
               "source_server_id": source, "target_server_id": target,
               "schema_version": data["schema_version"], "recovery": report}
-    if data["schema_version"] == 2:
+    if data["schema_version"] >= 2:
         result["target_engine_id"] = validated_engine_id(data.get("target_engine_id"))
+    if data["schema_version"] == 3:
+        result["source_engine_id"] = validated_engine_id(data.get("source_engine_id"))
+        if result["source_engine_id"] == result["target_engine_id"]:
+            raise RecoveryJournalError("Source and target engine identities are identical.")
     return result
 
 
@@ -137,8 +141,8 @@ def reconcile_journal(journal, load_servers_config, execute_docker, execute_comm
         result["observations"] = [{**entry, "presence": "unknown"} for entry in resources]
         return result
 
-    expected = journal.get("target_engine_id") if journal.get("schema_version") == 2 else None
-    if journal.get("schema_version") == 2 and expected != result["current_engine_id"]:
+    expected = journal.get("target_engine_id") if journal.get("schema_version") in (2, 3) else None
+    if journal.get("schema_version") in (2, 3) and expected != result["current_engine_id"]:
         result["target_status"] = "engine_mismatch"
         result["observations"] = [{**entry, "presence": "unknown"} for entry in resources]
         return result
