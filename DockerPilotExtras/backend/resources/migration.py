@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import posixpath
 import re
 import shlex
 import subprocess
@@ -1575,18 +1576,46 @@ def create_migration_resource(
             return expected_id
 
         def _new_local_archive(self):
+            # Windows inherits the ACL of the user's temporary directory.
             directory = tempfile.mkdtemp(prefix="dockerpilot-archive-")
             path = os.path.join(directory, "archive.tar")
             try:
-                os.chmod(directory, 0o700)
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                if os.name == "posix":
+                    os.chmod(directory, 0o700)
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                             | getattr(os, "O_BINARY", 0), 0o600)
                 try:
-                    os.fchmod(fd, 0o600)
+                    if os.name == "posix":
+                        os.fchmod(fd, 0o600)
                 finally:
                     os.close(fd)
                 return path
             except Exception:
                 self._cleanup_local_archive(path)
+                raise
+
+        def _open_local_archive(self, path):
+            """Reject links/reparse points and nonregular inputs on both platforms."""
+            def require_regular(info):
+                if (not stat.S_ISREG(info.st_mode)
+                        or getattr(info, "st_file_attributes", 0)
+                        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+                    raise RuntimeError("Archive is not a regular file.")
+
+            before = os.lstat(path)
+            require_regular(before)
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+            try:
+                opened = os.fstat(fd)
+                require_regular(opened)
+                after = os.lstat(path)
+                require_regular(after)
+                if not os.path.samestat(before, opened) or not os.path.samestat(after, opened):
+                    raise RuntimeError("Archive changed during open.")
+                return fd
+            except Exception:
+                os.close(fd)
                 raise
 
         def _cleanup_local_archive(self, path):
@@ -1601,11 +1630,10 @@ def create_migration_resource(
                     app.logger.warning("Could not clean local archive: %s", _safe_error_message(exc))
 
         def _seal_local_archive(self, path):
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = self._open_local_archive(path)
             try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    raise RuntimeError("Archive is not a regular file.")
-                os.fchmod(fd, 0o600)
+                if os.name == "posix":
+                    os.fchmod(fd, 0o600)
             finally:
                 os.close(fd)
 
@@ -1630,7 +1658,7 @@ def create_migration_resource(
         def _cleanup_remote_archive(self, server, path):
             for command in (
                 f"rm -f -- {shlex.quote(path)}",
-                f"rmdir -- {shlex.quote(os.path.dirname(path))}",
+                f"rmdir -- {shlex.quote(posixpath.dirname(path))}",
             ):
                 try:
                     execute_command_via_ssh(server, command)
@@ -1807,7 +1835,7 @@ def create_migration_resource(
             check_cancel()
             if server is None or server.get("id") == "local":
                 digest = hashlib.sha256()
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                fd = self._open_local_archive(path)
                 with os.fdopen(fd, "rb") as stream:
                     if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                         raise RuntimeError("Archive is not a regular file.")

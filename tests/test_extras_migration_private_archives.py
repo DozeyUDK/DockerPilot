@@ -101,7 +101,7 @@ def test_sealing_refuses_symlink(resource, tmp_path, remote):
     victim.chmod(0o644)
     link = tmp_path / "archive.tar"
     link.symlink_to(victim)
-    with pytest.raises((OSError, subprocess.CalledProcessError)):
+    with pytest.raises((OSError, RuntimeError, subprocess.CalledProcessError)):
         if remote:
             resource._seal_remote_archive({"id": "test"}, str(link))
         else:
