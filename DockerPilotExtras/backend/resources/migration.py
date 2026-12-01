@@ -536,6 +536,24 @@ def create_migration_resource(
                         f"Skipping {len(skipped)} bind mount(s) during migration for {container_name}: {skipped}"
                     )
                 
+                # Cold-copy gate for classic migration. Never stop a running source
+                # implicitly. No-data migration and stopped-copy planning retain their semantics.
+                source_data_guard = None
+                if not copy_only and include_data and (
+                    container_config.get("mounts") or container_config.get("volumes")
+                ):
+                    try:
+                        baseline = self._stopped_source_snapshot(source_server, source_container_id, image_id)
+                    except Exception as exc:
+                        message = "Source data preflight failed: " + _redact_sensitive_text(exc)
+                        update_progress('failed', 0, message)
+                        return {'error': message, 'code': 'SOURCE_DATA_NOT_QUIESCENT'}, 409
+
+                    def source_data_guard():
+                        check_cancel()
+                        if self._stopped_source_snapshot(source_server, source_container_id, image_id) != baseline:
+                            raise RuntimeError("Source lifecycle changed during data migration; refusing cutover.")
+
                 if not copy_only:
                     # Step 1.5: Save deployment config (YAML) for proper container recreation
                     update_progress('saving_config', 15, 'Saving deployment configuration...')
@@ -786,6 +804,14 @@ def create_migration_resource(
                     update_progress('failed', 0, message)
                     return {'error': message, 'code': 'TARGET_PREFLIGHT_FAILED'}, 500
 
+                if source_data_guard is not None:
+                    try:
+                        source_data_guard()
+                    except Exception as exc:
+                        message = "Source data preflight failed: " + _redact_sensitive_text(exc)
+                        update_progress('failed', 0, message)
+                        return {'error': message, 'code': 'SOURCE_DATA_NOT_QUIESCENT'}, 409
+
                 # Mount transfer and container creation cannot be rolled back atomically.
                 if operation_context is not None:
                     operation_context.begin_finalization()
@@ -809,6 +835,7 @@ def create_migration_resource(
                             target_server=target_server if target_server_id != 'local' else None,
                             check_cancel=check_cancel,
                             update_progress=update_progress,
+                            source_data_guard=source_data_guard,
                         )
     
                         skipped_mounts = migration_summary.get('skipped', []) if isinstance(migration_summary, dict) else []
@@ -907,6 +934,8 @@ def create_migration_resource(
                 app.logger.info(f"Creating container on target server using image tag: {target_image_tag}...")
                 try:
                     
+                    if source_data_guard is not None:
+                        source_data_guard()
                     # Recheck mutable port and platform conditions before creating the container.
                     arch_validation = self._validate_architecture_compatibility(target_server, image_id)
                     if (arch_validation.get("migration_possible") is not True
@@ -1359,6 +1388,29 @@ def create_migration_resource(
             """Open a strictly verified SSH client for SFTP transfers."""
             return open_ssh_client_for_transfer(server_config)
 
+        def _stopped_source_snapshot(self, server, source_id, image_id):
+            """Observe a stopped source by immutable ID and capture lifecycle markers."""
+            source_id = _require_source_container_id(source_id)
+            output = execute_docker_command_via_ssh(
+                server, shlex.join(["container", "inspect", "--format", "{{json .}}", source_id])
+            )
+            attrs = json.loads(output)
+            if (not isinstance(attrs, dict) or attrs.get("Id") != source_id
+                    or attrs.get("Image") != image_id):
+                raise RuntimeError("Source container identity could not be verified.")
+            state = attrs.get("State")
+            if (not isinstance(state, dict) or state.get("Status") not in ("created", "exited")
+                    or any(state.get(key) is not False for key in
+                           ("Running", "Restarting", "Paused", "Dead"))):
+                raise RuntimeError("Stop the source container before copying mounted data.")
+            started, finished = state.get("StartedAt"), state.get("FinishedAt")
+            restarts = attrs.get("RestartCount")
+            if (not isinstance(started, str) or not started
+                    or not isinstance(finished, str) or not finished
+                    or type(restarts) is not int or restarts < 0):
+                raise RuntimeError("Source lifecycle markers could not be verified.")
+            return started, finished, restarts
+
         def _stop_original_source(self, server, source_id, *, local_client=None):
             """Stop only the originally inspected container; verify the result."""
             source_id = _require_source_container_id(source_id)
@@ -1765,6 +1817,8 @@ def create_migration_resource(
             target_server,
             check_cancel,
             update_progress,
+            *,
+            source_data_guard=None,
         ):
             """Migrate mount data (bind mounts + named volumes) from source to target server."""
             import shlex
@@ -1932,6 +1986,8 @@ def create_migration_resource(
                 archive_size_bytes = 0
 
                 try:
+                    if source_data_guard is not None:
+                        source_data_guard()
                     # 1) Create archive on source side
                     update_progress(
                         'migrating_data',
@@ -1978,6 +2034,8 @@ def create_migration_resource(
                         )
                         execute_shell_script_via_ssh(source_server, create_cmd)
     
+                    if source_data_guard is not None:
+                        source_data_guard()
                     if source_remote_archive:
                         self._seal_remote_archive(source_server, source_remote_archive)
                     else:
@@ -2043,6 +2101,8 @@ def create_migration_resource(
                     if self._archive_sha256(target_server, target_archive_path, check_cancel) != expected_sha256:
                         raise RuntimeError("Mount archive SHA-256 mismatch before restore.")
 
+                    if source_data_guard is not None:
+                        source_data_guard()
                     # 4) Restore archive on target mount
                     update_progress(
                         'migrating_data',

@@ -115,7 +115,7 @@ def test_inspect_failure_and_cancel(ready):
 
 
 @pytest.mark.parametrize("target_id", ["local", "target"])
-@pytest.mark.parametrize("outcome", ["ready", "not_ready", "stop_failure", "keep_source", "preflight_ports", "preflight_arch", "preflight_error"])
+@pytest.mark.parametrize("outcome", ["ready", "not_ready", "stop_failure", "keep_source", "preflight_ports", "preflight_arch", "preflight_error", "source_running", "source_restarted", "source_changed_after_copy", "source_stopped"])
 def test_cutover_order(monkeypatch, target_id, outcome):
     events = []
     source_id = "d" * 64
@@ -172,7 +172,23 @@ def test_cutover_order(monkeypatch, target_id, outcome):
         }
     elif outcome == "preflight_error":
         resource._check_port_availability.side_effect = OSError("probe failed")
-    resource._migrate_mount_data_between_servers = Mock()
+    stateful = outcome.startswith("source_")
+    if stateful:
+        resource._extract_container_config_from_inspect.return_value = {
+            "mounts": [{"type": "volume", "name": "data-volume", "destination": "/data"}]
+        }
+    resource._stopped_source_snapshot = Mock(return_value=("start", "finish", 0))
+    if outcome == "source_running":
+        resource._stopped_source_snapshot.side_effect = RuntimeError("Stop the source container")
+    elif outcome == "source_restarted":
+        resource._stopped_source_snapshot.side_effect = [
+            ("start", "finish", 0), ("new-start", "new-finish", 0)
+        ]
+    elif outcome == "source_changed_after_copy":
+        resource._stopped_source_snapshot.side_effect = [
+            ("start", "finish", 0), ("start", "finish", 0), ("new-start", "new-finish", 0)
+        ]
+    resource._migrate_mount_data_between_servers = Mock(return_value={"skipped": []})
     def subprocess_run(args, **kwargs):
         if args[1] == "run":
             events.append("run")
@@ -192,7 +208,7 @@ def test_cutover_order(monkeypatch, target_id, outcome):
     result = resource.execute_migration({
         "container_name": "demo", "source_server_id": "source",
         "target_server_id": target_id, "stop_source": outcome != "keep_source",
-        "include_data": outcome.startswith("preflight_"),
+        "include_data": outcome.startswith("preflight_") or stateful,
     }, operation_context=context)
     if outcome.startswith("preflight_"):
         body, status = result
@@ -203,8 +219,25 @@ def test_cutover_order(monkeypatch, target_id, outcome):
         context.begin_finalization.assert_not_called()
         resource._migrate_mount_data_between_servers.assert_not_called()
         assert events == []
-    elif outcome == "ready":
+    elif outcome in ("source_running", "source_restarted"):
+        body, status = result
+        assert status == 409
+        assert body["code"] == "SOURCE_DATA_NOT_QUIESCENT"
+        context.begin_finalization.assert_not_called()
+        resource._migrate_mount_data_between_servers.assert_not_called()
+        assert events == []
+        if outcome == "source_running":
+            resource._export_remote_image.assert_not_called()
+    elif outcome == "source_changed_after_copy":
+        body, status = result
+        assert status == 500
+        assert "Source lifecycle changed" in body["error"]
+        resource._migrate_mount_data_between_servers.assert_called_once()
+        assert events == []
+    elif outcome in ("ready", "source_stopped"):
         assert result["success"] is True
+        if outcome == "source_stopped":
+            assert callable(resource._migrate_mount_data_between_servers.call_args.kwargs["source_data_guard"])
         assert events == ["run", "verify", "stop", "completed"]
     elif outcome == "keep_source":
         assert result["target_health"] == "healthy"

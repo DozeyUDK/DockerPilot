@@ -142,3 +142,31 @@ def test_local_sha256_streaming_and_cancellation(migration, tmp_path):
     cancel.side_effect = RuntimeError("cancelled")
     with pytest.raises(RuntimeError, match="cancelled"):
         resource._archive_sha256(None, str(path), cancel)
+
+
+@pytest.mark.parametrize("fail_at", [1, 2, 3])
+def test_source_guard_blocks_restore_and_cleans_archives(migration, fail_at):
+    resource, docker, shell, command, archives = migration
+    guard = Mock(side_effect=[None] * (fail_at - 1) + [RuntimeError("source changed")])
+    with pytest.raises(RuntimeError, match="source changed"):
+        resource._migrate_mount_data_between_servers(
+            "demo", {"mounts": [volume("data-volume")]}, SOURCE, TARGET,
+            Mock(), Mock(), source_data_guard=guard,
+        )
+    assert guard.call_count == fail_at
+    assert not any("tar -xpf" in call.args[1] for call in shell.call_args_list)
+    assert not archives
+    if fail_at <= 2:
+        resource._upload_file_to_server.assert_not_called()
+
+
+def test_source_guard_covers_all_archives(migration):
+    resource, docker, shell, command, archives = migration
+    guard = Mock()
+    result = resource._migrate_mount_data_between_servers(
+        "demo", {"mounts": [volume("one-volume"), volume("two-volume")]},
+        SOURCE, TARGET, Mock(), Mock(), source_data_guard=guard,
+    )
+    assert result["total_migrated"] == 2
+    assert guard.call_count == 6
+    assert not archives
