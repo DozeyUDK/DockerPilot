@@ -58,6 +58,22 @@ jobs:
       working-directory: components/rmg
       run: cargo test --all-targets
 
+    - name: Build RMG for cross-language contract tests
+      working-directory: components/rmg
+      run: cargo build --locked
+
+    - uses: actions/setup-python@v4
+      with:
+        python-version: "3.11"
+
+    - name: Install Python contract test dependencies
+      run: pip install -e .[test]
+
+    - name: Validate RMG naming and real scanner integration
+      env:
+        RMG_TEST_BIN: ${{ github.workspace }}/components/rmg/target/debug/rmg
+      run: pytest -q tests/test_rmg_rename_contract.py
+
   windows-smoke:
     runs-on: windows-latest
     steps:
