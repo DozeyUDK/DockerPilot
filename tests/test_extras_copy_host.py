@@ -57,6 +57,7 @@ def copy_host():
         save_deployment_config=Mock(), infer_port_mapping_for_host_network=Mock(),
     )()
     resource._check_port_availability = Mock(return_value=[])
+    resource._check_shared_volume_writers = Mock()
     return resource, source, commands, responses
 
 
@@ -229,3 +230,20 @@ def test_copy_rejects_unreplayable_group_configuration(copy_host):
     with pytest.raises(ValueError, match="supplementary group configuration"):
         resource.copy_plan(PAYLOAD)
     assert not any(command[0] == "create" for command in commands)
+
+
+def test_copy_with_data_rejects_shared_writer_before_finalization(copy_host):
+    resource, source, commands, _ = copy_host
+    source.status = "exited"
+    source.attrs["Mounts"] = [
+        {"Type": "volume", "Name": "source-data", "Source": "/data", "Destination": "/data", "RW": True}
+    ]
+    config = resource._copy_configuration(source, TARGET, True)
+    resource._check_shared_volume_writers.side_effect = RuntimeError("potential active writer")
+    transfer = resource._migrate_mount_data_between_servers = Mock()
+    context = Mock()
+    with pytest.raises(RuntimeError, match="potential active writer"):
+        resource._create_stopped_copy(source, TARGET, config, True, IMAGE, "target-engine", Mock(), Mock(), context)
+    context.begin_finalization.assert_not_called()
+    transfer.assert_not_called()
+    assert not any(cmd[0] == "create" for cmd in commands)
