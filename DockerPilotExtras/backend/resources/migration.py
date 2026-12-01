@@ -1677,6 +1677,66 @@ def create_migration_resource(
             finally:
                 ssh.close()
     
+        def _check_migration_mount_targets(self, target_server, mounts):
+            """Refuse existing legacy mount destinations, even when currently empty."""
+            import posixpath
+
+            volumes = set()
+            binds = set()
+            for mount in mounts:
+                if mount["type"].strip() == "volume":
+                    # Copy to Host already uses operation-specific volume names.
+                    if mount.get("copy_target_volume"):
+                        continue
+                    name = (mount.get("name") or mount.get("source") or "").strip()
+                    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]+", name):
+                        raise ValueError("Invalid target volume name.")
+                    volumes.add(name)
+                else:
+                    path = (mount.get("source") or "").strip()
+                    if (not path.startswith("/") or path.startswith("//")
+                            or posixpath.normpath(path) != path or path == "/"):
+                        raise ValueError("Target bind path must be absolute and normalized.")
+                    if any(path == other or path.startswith(other + "/")
+                           or other.startswith(path + "/") for other in binds):
+                        raise ValueError("Overlapping target bind paths require manual migration.")
+                    binds.add(path)
+
+            if volumes:
+                output = execute_docker_command_via_ssh(
+                    target_server, "volume ls --format '{{.Name}}'"
+                )
+                if not isinstance(output, str):
+                    raise RuntimeError("Could not verify target volume inventory.")
+                names = {line.strip() for line in output.splitlines() if line.strip()}
+                if any(not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]+", name) for name in names):
+                    raise RuntimeError("Invalid target volume inventory.")
+                collisions = volumes & names
+                if collisions:
+                    raise RuntimeError(
+                        "Target volume already exists; refusing to overwrite: "
+                        + ", ".join(sorted(collisions))
+                    )
+
+            for path in sorted(binds):
+                # Walk from root so inaccessible or symlinked ancestors cannot
+                # turn an existing path into an apparently absent destination.
+                script = (
+                    f"remaining={shlex.quote(path.lstrip('/'))}; parent=/; "
+                    'while [ -n "$remaining" ]; do '
+                    '[ -d "$parent" ] && [ -x "$parent" ] || exit 1; '
+                    'part=${remaining%%/*}; '
+                    'case "$remaining" in */*) remaining=${remaining#*/};; *) remaining=;; esac; '
+                    'candidate="${parent%/}/$part"; '
+                    'if [ -L "$candidate" ]; then exit 1; fi; '
+                    'if [ ! -e "$candidate" ]; then printf "%s\n" ABSENT; exit 0; fi; '
+                    'parent="$candidate"; '
+                    'done; printf "%s\n" EXISTS'
+                )
+                output = execute_shell_script_via_ssh(target_server, script)
+                if not isinstance(output, str) or output.strip() != "ABSENT":
+                    raise RuntimeError("Target bind path exists or cannot be verified; refusing to overwrite: " + path)
+
         def _migrate_mount_data_between_servers(
             self,
             container_name: str,
@@ -1779,6 +1839,11 @@ def create_migration_resource(
                 summary['total_skipped'] = len(summary['skipped'])
                 return summary
     
+            # Preflight every destination before creating any mount archive.
+            check_cancel()
+            self._check_migration_mount_targets(target_server, transferable)
+            restored_volumes = set()
+
             total = len(transferable)
             summary['total_transferable'] = total
             app.logger.info(f"Migrating data for {total} mount(s) of container {container_name}")
@@ -1791,6 +1856,16 @@ def create_migration_resource(
                 destination = (mount.get('destination') or '').strip()
                 effective_volume = mount_name or mount_source
     
+                # The same named volume may be mounted more than once.
+                # Transfer its contents only once, while preserving summary entries.
+                if mount_type == "volume" and not mount.get("copy_target_volume") and effective_volume in restored_volumes:
+                    summary["migrated"].append({
+                        "type": mount_type, "source": mount_source, "name": mount_name,
+                        "effective_volume": effective_volume, "destination": destination,
+                        "archive_size_bytes": 0,
+                    })
+                    continue
+
                 stage_msg = f"Migrating data [{idx}/{total}] {mount_type}:{destination}"
                 stage_progress = 84 + int((idx - 1) * 5 / max(total, 1))
                 update_progress('migrating_data', stage_progress, stage_msg)
@@ -1931,6 +2006,10 @@ def create_migration_resource(
                             progress_callback=upload_callback,
                         )
     
+                    # Recheck just before writing, in case the target changed.
+                    check_cancel()
+                    self._check_migration_mount_targets(target_server, [mount])
+
                     # 4) Restore archive on target mount
                     update_progress(
                         'migrating_data',
@@ -1970,7 +2049,7 @@ def create_migration_resource(
                         vol_q = shlex.quote(mount.get("copy_target_volume") or effective_volume)
                         archive_q = shlex.quote(target_archive_path)
                         restore_cmd = (
-                            f"docker volume create {vol_q} >/dev/null 2>&1 || true; "
+                            f"docker volume create {vol_q} >/dev/null && "
                             f"cat {archive_q} | "
                             "docker run --rm -i "
                             f"-v {vol_q}:/to "
@@ -1978,6 +2057,9 @@ def create_migration_resource(
                         )
                         execute_shell_script_via_ssh(target_server, restore_cmd)
     
+                    if mount_type == "volume" and not mount.get("copy_target_volume"):
+                        restored_volumes.add(effective_volume)
+
                     app.logger.info(
                         f"Data migration succeeded for mount {idx}/{total}: "
                         f"type={mount_type}, source={mount_source or effective_volume}, destination={destination}"
