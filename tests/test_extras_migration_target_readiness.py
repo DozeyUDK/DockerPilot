@@ -115,10 +115,11 @@ def test_inspect_failure_and_cancel(ready):
 
 
 @pytest.mark.parametrize("target_id", ["local", "target"])
-@pytest.mark.parametrize("outcome", ["ready", "not_ready", "stop_failure", "keep_source", "preflight_ports", "preflight_arch", "preflight_error", "source_running", "source_restarted", "source_changed_after_copy", "source_stopped", "source_shared_writer", "source_writer_after_copy", "source_bind_changed", "journal_write_failed", "journal_success", "journal_engine_changed", "journal_engine_changed_after_ready"])
+@pytest.mark.parametrize("outcome", ["ready", "not_ready", "stop_failure", "keep_source", "preflight_ports", "preflight_arch", "preflight_error", "source_running", "source_restarted", "source_changed_after_copy", "source_stopped", "source_shared_writer", "source_writer_after_copy", "source_bind_changed", "journal_write_failed", "journal_success", "journal_engine_changed", "journal_engine_changed_after_ready", "journal_source_changed", "journal_source_changed_after_ready", "journal_same_engine"])
 def test_cutover_order(monkeypatch, tmp_path, target_id, outcome):
     events = []
     engine = ["engine-target"]
+    source_engine = ["engine-target" if outcome == "journal_same_engine" else "engine-source"]
     source_id = "d" * 64
     attrs = {"Id": source_id, "Image": IMAGE, "Config": {"Image": "test:latest"}}
     def remote(server, command, **kwargs):
@@ -131,7 +132,7 @@ def test_cutover_order(monkeypatch, tmp_path, target_id, outcome):
                 "Running": False, "Restarting": False, "Status": "exited"
             }})
         if args[0] == "info":
-            return engine[0]
+            return source_engine[0] if server == SOURCE else engine[0]
         if args[0] == "ps":
             return ""
         if args[:2] == ["image", "inspect"]:
@@ -154,16 +155,16 @@ def test_cutover_order(monkeypatch, tmp_path, target_id, outcome):
         Resource=object, app=SimpleNamespace(logger=logging.getLogger(__name__)),
         request=None, datetime_cls=datetime, migration_progress={}, migration_cancel_flags={},
         load_servers_config=lambda: {"servers": [SOURCE, TARGET]},
-        get_dockerpilot=lambda: SimpleNamespace(client=SimpleNamespace(images=images)),
+        get_dockerpilot=lambda: SimpleNamespace(client=SimpleNamespace(images=images, info=lambda: {"ID": engine[0]})),
         execute_command_via_ssh=Mock(), execute_docker_command_via_ssh=remote,
         save_deployment_config=Mock(), infer_port_mapping_for_host_network=Mock(),
         recovery_journal_dir=tmp_path / "journal" if outcome.startswith("journal_") else None,
     )()
     resource._extract_container_config_from_inspect = Mock(return_value={})
     resource._export_remote_image = Mock(return_value="a" * 64)
-    if outcome == "journal_engine_changed":
+    if outcome in ("journal_engine_changed", "journal_source_changed"):
         def export_and_change(*args, **kwargs):
-            engine[0] = "different-engine"
+            (source_engine if outcome == "journal_source_changed" else engine)[0] = "different-engine"
             return "a" * 64
         resource._export_remote_image.side_effect = export_and_change
     resource._archive_sha256 = Mock(return_value="a" * 64)
@@ -223,8 +224,8 @@ def test_cutover_order(monkeypatch, tmp_path, target_id, outcome):
         events.append("verify")
         if outcome == "not_ready":
             raise RuntimeError("unhealthy")
-        if outcome == "journal_engine_changed_after_ready":
-            engine[0] = "different-engine"
+        if outcome in ("journal_engine_changed_after_ready", "journal_source_changed_after_ready"):
+            (source_engine if outcome == "journal_source_changed_after_ready" else engine)[0] = "different-engine"
         return "healthy"
     resource._wait_for_target_ready = Mock(side_effect=verify)
     context = Mock()
@@ -245,14 +246,21 @@ def test_cutover_order(monkeypatch, tmp_path, target_id, outcome):
         resource._load_remote_image.assert_not_called()
         context.begin_finalization.assert_not_called()
         assert events == []
-    elif outcome == "journal_engine_changed":
+    elif outcome == "journal_same_engine":
+        body, status = result
+        assert status == 500
+        assert "distinct Docker engines" in body["error"]
+        resource._export_remote_image.assert_not_called()
+        resource._load_remote_image.assert_not_called()
+        assert events == []
+    elif outcome in ("journal_engine_changed", "journal_source_changed"):
         body, status = result
         assert status == 500
         assert "engine changed" in body["error"]
         resource._load_remote_image.assert_not_called()
         context.begin_finalization.assert_not_called()
         assert events == []
-    elif outcome == "journal_engine_changed_after_ready":
+    elif outcome in ("journal_engine_changed_after_ready", "journal_source_changed_after_ready"):
         body, status = result
         assert status == 500
         assert body["code"] == "TARGET_NOT_READY"
@@ -264,7 +272,8 @@ def test_cutover_order(monkeypatch, tmp_path, target_id, outcome):
         assert result["success"] is True
         payload = json.loads(next((tmp_path / "journal").glob("*.json")).read_text())
         assert payload["status"] == "completed"
-        assert payload["schema_version"] == 2
+        assert payload["schema_version"] == 3
+        assert payload["source_engine_id"] == "engine-source"
         assert payload["target_engine_id"] == "engine-target"
         assert payload["recovery"]["resources"][-1]["container_id"] == CID
         assert events == ["run", "verify", "stop", "completed"]
@@ -313,3 +322,24 @@ def test_cutover_order(monkeypatch, tmp_path, target_id, outcome):
              "container_id": CID},
         ]
         assert events == (["run", "verify"] if outcome == "not_ready" else ["run", "verify", "stop"])
+
+
+@pytest.mark.parametrize("server", [None, {"id": "local"}])
+@pytest.mark.parametrize("sdk_id", ["cli-engine", "other-engine", None])
+def test_local_engine_cli_sdk_identity(server, sdk_id):
+    from backend.services.migration_recovery import RecoveryJournalError
+    docker = Mock(return_value="cli-engine")
+    resource = migration.create_migration_resource(
+        Resource=object, app=SimpleNamespace(logger=logging.getLogger(__name__)),
+        request=None, datetime_cls=datetime, migration_progress={}, migration_cancel_flags={},
+        load_servers_config=Mock(),
+        get_dockerpilot=lambda: SimpleNamespace(client=SimpleNamespace(info=lambda: {"ID": sdk_id})),
+        execute_command_via_ssh=Mock(), execute_docker_command_via_ssh=docker,
+        save_deployment_config=Mock(), infer_port_mapping_for_host_network=Mock(),
+    )()
+    if sdk_id == "cli-engine":
+        assert resource._migration_engine_id(server) == "cli-engine"
+    else:
+        with pytest.raises(RecoveryJournalError):
+            resource._migration_engine_id(server)
+    docker.assert_called_once_with(server, "info --format '{{.ID}}'")

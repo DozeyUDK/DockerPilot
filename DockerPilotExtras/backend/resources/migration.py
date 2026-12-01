@@ -20,7 +20,7 @@ import uuid
 from backend.security import redact_sensitive_text as _redact_sensitive_text
 from backend.security import safe_error_message as _safe_error_message
 from backend.services.migration_runner import MigrationRunner, MigrationSpec
-from backend.services.migration_recovery import MigrationRecovery, RecoveryJournal, RecoveryJournalError
+from backend.services.migration_recovery import MigrationRecovery, RecoveryJournal, RecoveryJournalError, validated_engine_id
 
 
 _MAX_SAFE_ERROR_LENGTH = 500
@@ -217,6 +217,17 @@ def create_migration_resource(
             if not re.fullmatch(r"[a-zA-Z0-9:_-]{1,128}", engine):
                 raise ValueError("Could not identify the target Docker engine.")
             return engine
+
+        def _migration_engine_id(self, server):
+            """The CLI and SDK must address the same local Docker daemon."""
+            cli_id = validated_engine_id(
+                execute_docker_command_via_ssh(server, "info --format '{{.ID}}'")
+            )
+            if server is None or server.get("id") == "local":
+                sdk_id = validated_engine_id(get_dockerpilot().client.info().get("ID"))
+                if sdk_id != cli_id:
+                    raise RecoveryJournalError("Local Docker SDK and CLI engine identity mismatch.")
+            return cli_id
 
         def _check_copy_target(self, target, name):
             names = execute_docker_command_via_ssh(target, "ps -a --format '{{.Names}}'")
@@ -501,8 +512,12 @@ def create_migration_resource(
                     if copy_only:
                         target_server = copy_target
                     recovery.bind_target_engine(
-                        lambda: self._copy_engine_id(target_server),
+                        lambda: self._migration_engine_id(target_server),
                         expected=target_engine if copy_only else None,
+                    )
+                    recovery.bind_source_engine(
+                        lambda: self._migration_engine_id(source_server),
+                        expected=data.get("source_engine_id") if copy_only else None,
                     )
 
                 app.logger.info(f"Starting migration of {container_name} from {source_server_id} to {target_server_id}")
@@ -590,6 +605,7 @@ def create_migration_resource(
                         update_progress('failed', 0, f'Error extracting container configuration: {safe_error}')
                         return {'error': f'Failed to get container from source server: {safe_error}'}, 500
     
+                recovery.check_engines()
                 # Legacy migration has no transactional rollback for existing
                 # containers or their mount data. Refuse replacement before export.
                 conflict = self._migration_target_conflict(target_server, container_name)
@@ -675,6 +691,7 @@ def create_migration_resource(
                         # Don't fail migration if config save fails
                 
                 # Step 2: Export image from source
+                recovery.check_source_engine()
                 update_progress('exporting', 20, f'Exporting image {image_tag} from source...')
                 check_cancel()
                 
@@ -702,6 +719,7 @@ def create_migration_resource(
                         # Save image to tar using image ID (more reliable than tag)
                         # But also include the tag so it's preserved
                         app.logger.info(f"Saving image {export_image_tag} (ID: {image_id}) to {image_export_path}...")
+                        recovery.check_source_engine()
                         result = subprocess.run(
                             ['docker', 'save', '-o', image_export_path, export_image_tag],
                             capture_output=True,
@@ -717,6 +735,7 @@ def create_migration_resource(
                             )
                             # Try with image ID as fallback
                             app.logger.info(f"Trying docker save with image ID as fallback...")
+                            recovery.check_source_engine()
                             result = subprocess.run(
                                 ['docker', 'save', '-o', image_export_path, image_id],
                                 capture_output=True,
@@ -778,6 +797,7 @@ def create_migration_resource(
                         expected_image_sha256 = self._export_remote_image(
                             source_server, export_image_tag, image_export_path,
                             download_progress, check_cancel,
+                            **({"engine_guard": recovery.check_source_engine} if recovery_journal_dir is not None else {}),
                         )
                     except Exception as e:
                         error_msg = f'Failed to export image from remote: {_redact_sensitive_text(e)}'
@@ -826,14 +846,14 @@ def create_migration_resource(
                         self._load_remote_image(
                             target_server, image_export_path, upload_progress,
                             check_cancel, update_progress, expected_sha256=expected_image_sha256,
-                            **({"engine_guard": recovery.check_target_engine} if recovery_journal_dir is not None else {}),
+                            **({"engine_guard": recovery.check_engines} if recovery_journal_dir is not None else {}),
                         )
 
                     destination = None if target_server_id == 'local' else target_server
                     self._verify_image_identity(destination, image_id)
                     recovery.record("image", image_id, "verified")
                     if not copy_only:
-                        recovery.check_target_engine()
+                        recovery.check_engines()
                         # Preserve the deployment-config tag even when save fell back to the ID.
                         # The tag is operation-specific and is never used to select the runtime image.
                         if destination is None:
@@ -1155,10 +1175,11 @@ def create_migration_resource(
                     update_progress('stopping_source', 95, 'Stopping source container...')
                     check_cancel()
                     try:
-                        recovery.check_target_engine()
+                        recovery.check_engines()
                         self._stop_original_source(
                             source_server, source_container_id,
                             local_client=pilot.client if source_server_id == 'local' else None,
+                            **({"engine_guard": recovery.check_engines} if recovery_journal_dir is not None else {}),
                         )
                     except Exception as e:
                         app.logger.warning("Failed to stop source container: %s", _safe_error_message(e))
@@ -1168,7 +1189,7 @@ def create_migration_resource(
                                 'created_container_id': created_container_id,
                                 'source_container_id': source_container_id}, 500
 
-                recovery.check_target_engine()
+                recovery.check_engines()
                 update_progress('completed', 100, f'Migration completed successfully! Container {container_name} is running on target server.')
 
                 # Clean up progress after success
@@ -1614,7 +1635,7 @@ def create_migration_resource(
                 raise RuntimeError("Source lifecycle markers could not be verified.")
             return started, finished, restarts
 
-        def _stop_original_source(self, server, source_id, *, local_client=None):
+        def _stop_original_source(self, server, source_id, *, local_client=None, engine_guard=None):
             """Stop only the originally inspected container; verify the result."""
             source_id = _require_source_container_id(source_id)
 
@@ -1635,8 +1656,12 @@ def create_migration_resource(
                 verify_identity(original.attrs)
                 if original.id != source_id:
                     raise RuntimeError("Source container identity changed; refusing stop.")
+                if engine_guard is not None:
+                    engine_guard()
                 original.stop()
                 original.reload()
+                if engine_guard is not None:
+                    engine_guard()
                 verify_stopped(original.attrs)
                 return
 
@@ -1649,7 +1674,11 @@ def create_migration_resource(
                 return json.loads(execute_docker_command_via_ssh(server, inspect_command))
 
             verify_identity(inspect_original())
+            if engine_guard is not None:
+                engine_guard()
             execute_docker_command_via_ssh(server, shlex.join(["container", "stop", source_id]))
+            if engine_guard is not None:
+                engine_guard()
             verify_stopped(inspect_original())
 
         def _wait_for_target_ready(self, target, container_id, image_id, check_cancel,
@@ -1824,11 +1853,13 @@ def create_migration_resource(
                     app.logger.warning("Could not clean remote archive: %s", _safe_error_message(exc))
 
         def _export_remote_image(self, server_config, image_tag, local_path,
-                                 progress_callback, check_cancel):
+                                 progress_callback, check_cancel, *, engine_guard=None):
             """Remove the operation-owned remote archive even on failure."""
             check_cancel()
             remote_path = self._new_remote_archive(server_config, "export")
             try:
+                if engine_guard is not None:
+                    engine_guard()
                 execute_docker_command_via_ssh(
                     server_config, f"save -o {remote_path} {shlex.quote(image_tag)}"
                 )
@@ -2300,6 +2331,8 @@ def create_migration_resource(
                 archive_size_bytes = 0
 
                 try:
+                    if recovery is not None:
+                        recovery.check_engines()
                     if source_data_guard is not None:
                         source_data_guard()
                     # 1) Create archive on source side
@@ -2348,6 +2381,8 @@ def create_migration_resource(
                         )
                         execute_shell_script_via_ssh(source_server, create_cmd)
     
+                    if recovery is not None:
+                        recovery.check_engines()
                     if source_data_guard is not None:
                         source_data_guard()
                     if source_remote_archive:
@@ -2417,6 +2452,8 @@ def create_migration_resource(
                     if self._archive_sha256(target_server, target_archive_path, check_cancel) != expected_sha256:
                         raise RuntimeError("Mount archive SHA-256 mismatch before restore.")
 
+                    if recovery is not None:
+                        recovery.check_engines()
                     if source_data_guard is not None:
                         source_data_guard()
                     # 4) Restore archive on target mount
