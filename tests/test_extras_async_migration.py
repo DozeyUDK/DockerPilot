@@ -638,3 +638,39 @@ def test_failed_deferred_start_does_not_consume_pending_copy():
     assert status == 409
     assert "unreachable" in body["error"]
     assert registry.snapshot(job["id"])["metadata"].get("copy_started") is None
+
+
+def test_failed_job_preserves_only_structured_recovery():
+    service, registry, _ = _service(MigrationResult({
+        "error": "raw-secret",
+        "recovery": {"resources": [
+            {"kind": "container", "reference": "api", "stage": "id_returned",
+             "container_id": "a" * 64, "debug": "raw-secret"}
+        ], "ownership_confirmed": True},
+    }, 500, True))
+    job = service.submit(MigrationSpec("api", "dev", "prod"))
+    failed = service.execute_next()
+    assert failed["status"] == "failed"
+    report = failed["metadata"]["recovery"]
+    assert report["resources"][0]["container_id"] == "a" * 64
+    assert report["ownership_confirmed"] is False
+    assert "raw-secret" not in repr(registry.snapshot(job["id"]))
+
+
+def test_cancelled_job_retains_recovery_from_image_transfer():
+    registry = MigrationJobRegistry(id_factory=_Ids(), terminal_ttl=None)
+    job_id = None
+
+    class CancellingRunner:
+        def run_inline(self, spec, *, execution_context=None, operation_context=None):
+            registry.request_cancel(job_id)
+            return MigrationResult({"error": "cancelled", "recovery": {"resources": [
+                {"kind": "image", "reference": "sha256:" + "a" * 64, "stage": "attempted"}
+            ]}}, 500, True)
+
+    service = MigrationService(CancellingRunner(), registry=registry,
+                               auto_start=False, start_on_submit=False)
+    job_id = service.submit(MigrationSpec("api", "dev", "prod"))["id"]
+    result = service.execute_next()
+    assert result["status"] == "cancelled"
+    assert result["metadata"]["recovery"]["resources"][0]["kind"] == "image"

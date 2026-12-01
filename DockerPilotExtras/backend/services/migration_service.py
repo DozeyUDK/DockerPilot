@@ -23,6 +23,7 @@ from backend.services.migration_jobs import (
     MigrationJobRegistry,
 )
 from backend.services.migration_runner import MigrationResult, MigrationSpec
+from backend.services.migration_recovery import safe_recovery_report
 
 
 JobHook = Callable[[dict], None]
@@ -311,6 +312,10 @@ class MigrationService:
                 explicit_status=True,
             )
         metadata = {"mode": "inline", "http_status": result.status}
+        if not result.completed_successfully and isinstance(result.body, dict):
+            recovery = safe_recovery_report(result.body.get("recovery"))
+            if recovery is not None:
+                metadata["recovery"] = recovery
         self.registry.finish(
             job["id"],
             "completed" if result.completed_successfully else "failed",
@@ -422,11 +427,14 @@ class MigrationService:
         )
 
         finalizing = self.registry.snapshot(task.job_id)
-        if finalizing["cancel_requested"] and not finalizing["finalizing"]:
-            return self._finish_cancelled(task.job_id)
-
         metadata = dict(finalizing["metadata"])
         metadata["http_status"] = result.status
+        if not result.completed_successfully and isinstance(result.body, dict):
+            recovery = safe_recovery_report(result.body.get("recovery"))
+            if recovery is not None:
+                metadata["recovery"] = recovery
+        if finalizing["cancel_requested"] and not finalizing["finalizing"]:
+            return self._finish_cancelled(task.job_id, metadata=metadata)
         if result.completed_successfully:
             if task.spec.copy_only:
                 created = result.body.get("created_container_id")
@@ -472,7 +480,7 @@ class MigrationService:
             message="Migration failed",
         )
 
-    def _finish_cancelled(self, job_id: str) -> dict:
+    def _finish_cancelled(self, job_id: str, *, metadata=None) -> dict:
         current = self.registry.snapshot(job_id)
         if current["status"] in {"completed", "failed", "cancelled"}:
             return current
@@ -486,4 +494,5 @@ class MigrationService:
             "cancelled",
             stage="cancelled",
             message="Migration cancelled",
+            metadata=metadata,
         )
