@@ -65,6 +65,8 @@ def migration():
         side_effect=lambda server, remote, local, **kw: Path(local).write_bytes(archives[(server["id"], remote)]))
     resource._upload_file_to_server = Mock(
         side_effect=lambda server, local, remote, **kw: archives.__setitem__((server["id"], remote), Path(local).read_bytes()))
+    resource._mount_archive_manifest = Mock(return_value={"fixture": "archive"})
+    resource._verify_restored_mount = Mock()
     return resource, docker, shell, command, archives
 
 
@@ -169,4 +171,35 @@ def test_source_guard_covers_all_archives(migration):
     )
     assert result["total_migrated"] == 2
     assert guard.call_count == 6
+    assert not archives
+
+
+def test_invalid_source_manifest_blocks_target_writes(migration):
+    resource, _, shell, _, archives = migration
+    resource._mount_archive_manifest.side_effect = RuntimeError("invalid manifest")
+    with pytest.raises(RuntimeError, match="invalid manifest"):
+        run(resource)
+    resource._upload_file_to_server.assert_not_called()
+    resource._verify_restored_mount.assert_not_called()
+    assert shell.call_count == 1
+    assert not archives
+
+
+def test_restore_verification_failure_blocks_next_mount(migration):
+    resource, _, shell, _, archives = migration
+    resource._verify_restored_mount.side_effect = RuntimeError("restored contents differ")
+    with pytest.raises(RuntimeError, match="restored contents differ"):
+        run(resource, mounts=[volume("first-volume"), volume("second-volume")])
+    resource._verify_restored_mount.assert_called_once()
+    assert resource._verify_restored_mount.call_args.args[2] == "first-volume"
+    assert sum("tar -xpf" in call.args[1] for call in shell.call_args_list) == 1
+    assert not archives
+
+
+def test_copy_volume_verifies_actual_destination_name(migration):
+    resource, _, _, _, archives = migration
+    mount = {**volume("source-volume"), "copy_target_volume": "new-copy-volume"}
+    assert run(resource, mounts=[mount])["total_migrated"] == 1
+    resource._verify_restored_mount.assert_called_once()
+    assert resource._verify_restored_mount.call_args.args[2] == "new-copy-volume"
     assert not archives

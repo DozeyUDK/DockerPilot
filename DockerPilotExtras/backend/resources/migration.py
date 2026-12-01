@@ -12,6 +12,7 @@ import re
 import shlex
 import subprocess
 import stat
+import tarfile
 import tempfile
 import time
 import uuid
@@ -1957,6 +1958,126 @@ def create_migration_resource(
                 raise RuntimeError("Invalid remote archive SHA-256 response.")
             return match.group(1)
 
+        def _mount_archive_manifest(self, path, check_cancel):
+            """Compare filesystem semantics, not TAR ordering or header encoding."""
+            def member_path(name):
+                if not name or name.startswith("/") or ".." in name.split("/"):
+                    raise RuntimeError("Unsafe mount archive member path.")
+                return posixpath.normpath(name)
+
+            entries = {}
+            links = {}
+            fd = self._open_local_archive(path)
+            with os.fdopen(fd, "rb") as stream, tarfile.open(fileobj=stream, mode="r|") as archive:
+                for member in archive:
+                    check_cancel()
+                    name = member_path(member.name)
+                    if name in entries or name in links:
+                        raise RuntimeError("Duplicate mount archive member.")
+                    metadata = (member.mode & 0o7777, member.uid, member.gid)
+                    if member.isreg():
+                        digest = hashlib.sha256()
+                        payload = archive.extractfile(member)
+                        if payload is None:
+                            raise RuntimeError("Missing mount archive file data.")
+                        with payload:
+                            for chunk in iter(lambda: payload.read(1024 * 1024), b""):
+                                check_cancel()
+                                digest.update(chunk)
+                        entries[name] = ("file", metadata, member.size, digest.hexdigest())
+                    elif member.isdir():
+                        entries[name] = ("dir", metadata)
+                    elif member.issym():
+                        entries[name] = ("symlink", metadata, member.linkname)
+                    elif member.islnk():
+                        links[name] = member_path(member.linkname)
+                    elif member.isfifo():
+                        entries[name] = ("fifo", metadata)
+                    elif member.ischr() or member.isblk():
+                        entries[name] = ("char" if member.ischr() else "block", metadata,
+                                         member.devmajor, member.devminor)
+                    else:
+                        raise RuntimeError("Unsupported mount archive member type.")
+            if not entries:
+                raise RuntimeError("Mount archive contains no filesystem entries.")
+
+            # TAR implementations may choose a different first member for a
+            # hardlink group. Normalize by the set of linked filesystem paths.
+            roots = {}
+            groups = {}
+            for name in links:
+                check_cancel()
+                chain = []
+                seen = set()
+                target = name
+                while target in links and target not in roots:
+                    if target in seen:
+                        raise RuntimeError("Cyclic mount archive hardlink.")
+                    seen.add(target)
+                    chain.append(target)
+                    target = links[target]
+                target = roots.get(target, target)
+                # POSIX hardlinks can reference non-directory inodes, including
+                # symlinks themselves. Preserve the underlying type and metadata.
+                if target not in entries or entries[target][0] not in (
+                    "file", "symlink", "fifo", "char", "block"
+                ):
+                    raise RuntimeError("Invalid mount archive hardlink target.")
+                for item in chain:
+                    roots[item] = target
+                groups.setdefault(target, set()).add(name)
+            for root, group in groups.items():
+                paths = tuple(sorted(group | {root}))
+                record = entries[root] + (paths,)
+                for name in paths:
+                    entries[name] = record
+            return entries
+
+        def _verify_restored_mount(self, target, mount_type, target_source, bind_kind,
+                                   source_manifest, check_cancel):
+            """Read the actual restored filesystem back via a read-only helper."""
+            check_cancel()
+            local_path = self._new_local_archive()
+            remote_path = None
+            try:
+                if target is not None:
+                    remote_path = self._new_remote_archive(target, "mount-verify")
+                path = remote_path or local_path
+                if mount_type == "volume":
+                    self._require_source_volume(target, target_source)
+                    options = ["type=volume", f"source={target_source}", "target=/verify",
+                               "readonly", "volume-nocopy"]
+                    member = "."
+                else:
+                    host_path = (posixpath.dirname(target_source) or "/"
+                                 if bind_kind == "file" else target_source)
+                    options = ["type=bind", f"source={host_path}", "target=/verify", "readonly"]
+                    member = "./" + posixpath.basename(target_source) if bind_kind == "file" else "."
+                # Docker's --mount argument uses CSV quoting.
+                buffer = io.StringIO()
+                csv.writer(buffer, lineterminator="").writerow(options)
+                command = shlex.join([
+                    "docker", "run", "--rm", "--mount", buffer.getvalue(),
+                    "alpine", "tar", "-cpf", "-", "-C", "/verify", member,
+                ])
+                execute_shell_script_via_ssh(target, command + " > " + shlex.quote(path))
+                check_cancel()
+                if remote_path:
+                    self._seal_remote_archive(target, path)
+                    expected = self._archive_sha256(target, path, check_cancel)
+                    self._download_file_from_server(target, path, local_path)
+                    if self._archive_sha256(None, local_path, check_cancel) != expected:
+                        raise RuntimeError("Restore verification archive SHA-256 mismatch.")
+                else:
+                    self._seal_local_archive(local_path)
+                actual = self._mount_archive_manifest(local_path, check_cancel)
+                if actual != source_manifest:
+                    raise RuntimeError("Restored mount contents or metadata differ from source archive.")
+            finally:
+                self._cleanup_local_archive(local_path)
+                if remote_path:
+                    self._cleanup_remote_archive(target, remote_path)
+
         def _migrate_mount_data_between_servers(
             self,
             container_name: str,
@@ -2205,6 +2326,8 @@ def create_migration_resource(
                     if self._archive_sha256(None, local_archive_path, check_cancel) != expected_sha256:
                         raise RuntimeError("Mount archive SHA-256 mismatch after download.")
 
+                    source_manifest = self._mount_archive_manifest(local_archive_path, check_cancel)
+
                     # 3) Place archive on target (upload if remote)
                     if target_server is None:
                         target_archive_path = local_archive_path
@@ -2248,7 +2371,7 @@ def create_migration_resource(
                     if mount_type == 'bind':
                         target_source = mount_source
                         if bind_kind == 'file':
-                            restore_host_path = os.path.dirname(target_source) or '/'
+                            restore_host_path = posixpath.dirname(target_source) or '/'
                         else:
                             restore_host_path = target_source
                         restore_host_q = shlex.quote(restore_host_path)
@@ -2272,6 +2395,14 @@ def create_migration_resource(
                         )
                         execute_shell_script_via_ssh(target_server, restore_cmd)
     
+                    update_progress('migrating_data', 89, f"[{idx}/{total}] Verifying restored mount...")
+                    self._verify_restored_mount(
+                        target_server, mount_type,
+                        mount_source if mount_type == "bind" else (mount.get("copy_target_volume") or effective_volume),
+                        bind_kind if mount_type == "bind" else None,
+                        source_manifest, check_cancel,
+                    )
+
                     if mount_type == "volume" and not mount.get("copy_target_volume"):
                         restored_volumes.add(effective_volume)
 
