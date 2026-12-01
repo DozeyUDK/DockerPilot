@@ -115,7 +115,7 @@ def test_inspect_failure_and_cancel(ready):
 
 
 @pytest.mark.parametrize("target_id", ["local", "target"])
-@pytest.mark.parametrize("outcome", ["ready", "not_ready", "stop_failure", "keep_source"])
+@pytest.mark.parametrize("outcome", ["ready", "not_ready", "stop_failure", "keep_source", "preflight_ports", "preflight_arch", "preflight_error"])
 def test_cutover_order(monkeypatch, target_id, outcome):
     events = []
     source_id = "d" * 64
@@ -164,6 +164,15 @@ def test_cutover_order(monkeypatch, target_id, outcome):
     resource._validate_architecture_compatibility = Mock(return_value={
         "image_platform": "linux/amd64", "target_arch": "linux/amd64", "migration_possible": True
     })
+    if outcome == "preflight_ports":
+        resource._check_port_availability.return_value = ["8080"]
+    elif outcome == "preflight_arch":
+        resource._validate_architecture_compatibility.return_value = {
+            "image_platform": "linux/amd64", "target_arch": "linux/arm64", "migration_possible": False
+        }
+    elif outcome == "preflight_error":
+        resource._check_port_availability.side_effect = OSError("probe failed")
+    resource._migrate_mount_data_between_servers = Mock()
     def subprocess_run(args, **kwargs):
         if args[1] == "run":
             events.append("run")
@@ -183,8 +192,18 @@ def test_cutover_order(monkeypatch, target_id, outcome):
     result = resource.execute_migration({
         "container_name": "demo", "source_server_id": "source",
         "target_server_id": target_id, "stop_source": outcome != "keep_source",
+        "include_data": outcome.startswith("preflight_"),
     }, operation_context=context)
-    if outcome == "ready":
+    if outcome.startswith("preflight_"):
+        body, status = result
+        assert status == {"preflight_ports": 409, "preflight_arch": 400, "preflight_error": 500}[outcome]
+        assert body["code"] == {"preflight_ports": "TARGET_PORT_CONFLICT",
+                                "preflight_arch": "EMULATION_UNAVAILABLE",
+                                "preflight_error": "TARGET_PREFLIGHT_FAILED"}[outcome]
+        context.begin_finalization.assert_not_called()
+        resource._migrate_mount_data_between_servers.assert_not_called()
+        assert events == []
+    elif outcome == "ready":
         assert result["success"] is True
         assert events == ["run", "verify", "stop", "completed"]
     elif outcome == "keep_source":

@@ -62,6 +62,11 @@ def test_existing_target_never_modified(monkeypatch, target_id, phase, include_d
     resource._export_remote_image = Mock(return_value="a" * 64)
     resource._archive_sha256 = Mock(return_value="a" * 64)
     resource._load_remote_image = Mock()
+    resource._get_server_architecture = Mock(return_value="linux/amd64")
+    resource._validate_architecture_compatibility = Mock(return_value={
+        "target_arch": "linux/amd64", "image_platform": "linux/amd64", "migration_possible": True
+    })
+    resource._check_port_availability = Mock(return_value=[])
     resource._migrate_mount_data_between_servers = Mock()
     monkeypatch.setattr(migration.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0, stdout="", stderr="")))
     context = Mock()
