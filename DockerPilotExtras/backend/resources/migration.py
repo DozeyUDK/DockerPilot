@@ -331,7 +331,6 @@ def create_migration_resource(
             """Run the legacy migration without reading Flask request state."""
             try:
                 container_name = data.get('container_name')
-                safe_container_name = re.sub(r'[^a-zA-Z0-9_.-]', '_', str(container_name or 'container'))
                 source_server_id = data.get('source_server_id', 'local')
                 target_server_id = data.get('target_server_id')
                 copy_only = data.get('copy_only', False)
@@ -805,157 +804,28 @@ def create_migration_resource(
                     
                     app.logger.info(f"Transferring image to target server {target_server.get('hostname')}...")
                     try:
-                        try:
-                            ssh = self._open_ssh_client_for_transfer(target_server)
-                        except Exception as e:
-                            app.logger.error(
-                                "Failed to connect to target server %s: %s",
-                                target_server.get('hostname'),
-                                _safe_error_message(e),
-                            )
-                            safe_error = _redact_sensitive_text(e)
-                            update_progress('failed', 0, f'Error connecting to target server: {safe_error}')
-                            raise Exception(f"Failed to connect to target server: {safe_error}") from e
-
-                        # Upload image tar via SFTP
-                        remote_tar_path = f"/tmp/{safe_container_name}_migrated_{datetime.now().strftime('%Y%m%d%H%M%S')}.tar"
-                        if copy_only:
-                            remote_tar_path = f"/tmp/dockerpilot-copy-{uuid.uuid4().hex}.tar"
-                        
-                        # Check if local file exists
-                        if not os.path.exists(image_export_path.name):
-                            raise Exception(f"Local image file does not exist: {image_export_path.name}")
-                        
-                        file_size = os.path.getsize(image_export_path.name)
-                        file_size_mb = file_size / (1024*1024)
-                        app.logger.info(f"Uploading image file {image_export_path.name} ({file_size_mb:.2f} MB) to {remote_tar_path}")
-                        
-                        # Check available disk space before any remote write.
-                        try:
-                            _check_target_disk_space(
-                                target_server, file_size, execute_command_via_ssh, app.logger
-                            )
-                        except Exception:
-                            ssh.close()
-                            raise
-
-                        # Check write permissions in /tmp
-                        try:
-                            test_path = f"{remote_tar_path}.test"
-                            execute_command_via_ssh(
-                                target_server,
-                                f"touch {shlex.quote(test_path)}",
-                            )
-                            execute_command_via_ssh(
-                                target_server,
-                                f"rm -f {shlex.quote(test_path)}",
-                                check_exit_status=False,
-                            )
-                            app.logger.info("Write permissions verified in /tmp")
-                        except Exception as e:
-                            app.logger.error(
-                                "Cannot write to /tmp on target server: %s",
-                                _safe_error_message(e),
-                            )
-                            safe_error = _redact_sensitive_text(e)
-                            update_progress('failed', 0, f'No write permissions to /tmp on target server: {safe_error}')
-                            raise Exception(f"Cannot write to /tmp directory on target server: {safe_error}")
-                        
-                        try:
-                            sftp = ssh.open_sftp()
+                        last_logged_percent = -1
+                        def upload_progress(transferred, total):
+                            nonlocal last_logged_percent
+                            # Check if migration was cancelled during upload
+                            if cancellation_requested():
+                                app.logger.info(f"Migration cancelled during upload at {transferred / (1024*1024):.2f} MB")
+                                raise Exception('Migration was cancelled by user')
                             
-                            # Use callback to show progress during upload
-                            last_logged_percent = -1
-                            def upload_progress(transferred, total):
-                                nonlocal last_logged_percent
-                                # Check if migration was cancelled during upload
-                                if cancellation_requested():
-                                    app.logger.info(f"Migration cancelled during upload at {transferred / (1024*1024):.2f} MB")
-                                    raise Exception('Migration was cancelled by user')
-                                
-                                if total > 0:
-                                    percent = (transferred / total) * 100
-                                    if int(percent) // 10 > last_logged_percent:  # Log every 10%
-                                        app.logger.info(f"Upload progress: {percent:.1f}% ({transferred / (1024*1024):.2f} MB / {total / (1024*1024):.2f} MB)")
-                                        update_progress(
-                                            'transferring',
-                                            50 + int(percent * 0.2),  # 50-70
-                                            f"Uploading image to target: {percent:.1f}% ({transferred / (1024*1024):.2f} MB / {total / (1024*1024):.2f} MB)"
-                                        )
-                                        last_logged_percent = int(percent) // 10
-                            
-                            try:
-                                # Check cancel before starting upload
-                                check_cancel()
-                                
-                                # Try to remove any existing file first
-                                try:
-                                    sftp.remove(remote_tar_path)
-                                    app.logger.info(f"Removed existing file: {remote_tar_path}")
-                                except:
-                                    pass  # File doesn't exist, that's fine
-                                
-                                sftp.put(image_export_path.name, remote_tar_path, callback=upload_progress)
-                                app.logger.info(f"Successfully uploaded image to {remote_tar_path}")
-                                
-                                # Verify file was uploaded correctly
-                                try:
-                                    remote_stat = sftp.stat(remote_tar_path)
-                                    if remote_stat.st_size != file_size:
-                                        raise Exception(f"File size mismatch. Local: {file_size} bytes, Remote: {remote_stat.st_size} bytes")
-                                    app.logger.info(f"File verification successful. Size: {remote_stat.st_size} bytes")
-                                except Exception as verify_error:
-                                    app.logger.error(
-                                        "File verification failed: %s",
-                                        _safe_error_message(verify_error),
+                            if total > 0:
+                                percent = (transferred / total) * 100
+                                if int(percent) // 10 > last_logged_percent:  # Log every 10%
+                                    app.logger.info(f"Upload progress: {percent:.1f}% ({transferred / (1024*1024):.2f} MB / {total / (1024*1024):.2f} MB)")
+                                    update_progress(
+                                        'transferring',
+                                        50 + int(percent * 0.2),  # 50-70
+                                        f"Uploading image to target: {percent:.1f}% ({transferred / (1024*1024):.2f} MB / {total / (1024*1024):.2f} MB)"
                                     )
-                                    raise Exception(
-                                        f"Uploaded file verification failed: {_redact_sensitive_text(verify_error)}"
-                                    )
-                            except IOError as sftp_error:
-                                # SFTP specific error - try to get more details
-                                error_msg = _redact_sensitive_text(sftp_error)
-                                app.logger.error("SFTP put failed: %s", _safe_error_message(sftp_error))
-                                
-                                # Check if it's a disk space issue
-                                if 'No space left' in error_msg or 'disk full' in error_msg.lower():
-                                    raise Exception(f"Insufficient disk space on target server: {error_msg}")
-                                
-                                # Check if it's a permission issue
-                                if 'Permission denied' in error_msg or 'permission' in error_msg.lower():
-                                    raise Exception(f"Permission denied on target server: {error_msg}")
-                                
-                                # Generic SFTP error
-                                raise Exception(f"SFTP upload failed: {error_msg}. This may be due to insufficient disk space, permission issues, or network problems.")
-                            except Exception as sftp_error:
-                                app.logger.error("SFTP put failed: %s", _safe_error_message(sftp_error))
-                                raise Exception(
-                                    f"SFTP upload failed: {_redact_sensitive_text(sftp_error)}"
-                                )
-                            finally:
-                                sftp.close()
-                        except Exception as e:
-                            app.logger.error(
-                                "Failed to upload image file via SFTP: %s",
-                                _safe_error_message(e),
-                            )
-                            safe_error = _redact_sensitive_text(e)
-                            update_progress('failed', 0, f'Error transferring image: {safe_error}')
-                            raise Exception(f"Failed to upload image file: {safe_error}")
-                        finally:
-                            ssh.close()
+                                    last_logged_percent = int(percent) // 10
                         
-                        # Load image on target server
-                        update_progress('loading', 70, 'Loading image on target server...')
-                        check_cancel()
-                        
-                        app.logger.info(f"Loading image from {remote_tar_path} on target server {target_server.get('hostname')}...")
-                        app.logger.info(f"Expected image tag: {export_image_tag}")
-                        
-                        load_output, load_stderr = execute_docker_command_via_ssh(
-                            target_server,
-                            f"load -i {remote_tar_path}",
-                            return_stderr=True
+                        load_output, load_stderr = self._load_remote_image(
+                            target_server, image_export_path.name, upload_progress,
+                            check_cancel, update_progress,
                         )
                         # docker load outputs to stderr, so combine both
                         combined_output = (load_output or '') + (load_stderr or '')
@@ -969,7 +839,6 @@ def create_migration_resource(
                         load_output = combined_output
                         
                         if copy_only:
-                            execute_command_via_ssh(target_server, f"rm -f {shlex.quote(remote_tar_path)}", check_exit_status=False)
                             os.unlink(image_export_path.name)
                             return self._create_stopped_copy(
                                 copy_source, copy_target, copy_config, include_data,
@@ -1125,8 +994,6 @@ def create_migration_resource(
                             app.logger.error(error_msg)
                             raise Exception(error_msg)
 
-                        # Clean up remote tar
-                        execute_command_via_ssh(target_server, f"rm -f {shlex.quote(remote_tar_path)}", check_exit_status=False)
                         
                     except Exception as e:
                         error_msg = f'Failed to transfer image to target: {_redact_sensitive_text(e)}'
@@ -2133,6 +2000,67 @@ def create_migration_resource(
                 except Exception as exc:
                     app.logger.warning("Could not clean remote export: %s",
                                        _safe_error_message(exc))
+
+        def _load_remote_image(self, server_config, local_path, progress_callback,
+                               check_cancel, update_progress):
+            """Upload and load an operation-owned archive, releasing all resources."""
+            file_size = os.path.getsize(local_path)
+            check_cancel()
+            _check_target_disk_space(
+                server_config, file_size, execute_command_via_ssh, app.logger
+            )
+            remote_path = f"/tmp/dockerpilot-import-{uuid.uuid4().hex}.tar"
+            probe_path = remote_path + ".test"
+
+            def cleanup(path):
+                try:
+                    execute_command_via_ssh(server_config, f"rm -f {shlex.quote(path)}")
+                except Exception as exc:
+                    app.logger.warning("Could not clean remote import: %s", _safe_error_message(exc))
+
+            def close(connection):
+                try:
+                    connection.close()
+                except Exception as exc:
+                    app.logger.warning("Could not close transfer connection: %s", _safe_error_message(exc))
+
+            check_cancel()
+            try:
+                execute_command_via_ssh(server_config, f"touch {shlex.quote(probe_path)}")
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Cannot write to /tmp directory on target server: {_redact_sensitive_text(exc)}"
+                ) from exc
+            finally:
+                cleanup(probe_path)
+
+            archive_attempted = False
+            try:
+                check_cancel()
+                ssh = self._open_ssh_client_for_transfer(server_config)
+                try:
+                    sftp = ssh.open_sftp()
+                    try:
+                        check_cancel()
+                        archive_attempted = True
+                        sftp.put(local_path, remote_path, callback=progress_callback)
+                        remote_size = sftp.stat(remote_path).st_size
+                        if remote_size != file_size:
+                            raise RuntimeError(
+                                f"File size mismatch. Local: {file_size} bytes, Remote: {remote_size} bytes"
+                            )
+                    finally:
+                        close(sftp)
+                finally:
+                    close(ssh)
+                update_progress('loading', 70, 'Loading image on target server...')
+                check_cancel()
+                return execute_docker_command_via_ssh(
+                    server_config, f"load -i {remote_path}", return_stderr=True
+                )
+            finally:
+                if archive_attempted:
+                    cleanup(remote_path)
 
         def _download_file_from_server(self, server_config, remote_path: str, local_path: str, progress_callback=None):
             """Download file from remote server via SFTP."""
