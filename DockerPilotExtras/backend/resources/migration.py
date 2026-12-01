@@ -1749,7 +1749,6 @@ def create_migration_resource(
             """Migrate mount data (bind mounts + named volumes) from source to target server."""
             import shlex
             import tempfile
-            import time
     
             summary = {
                 'migrated': [],
@@ -1900,18 +1899,17 @@ def create_migration_resource(
     
                     return _callback
     
-                ts = int(time.time())
-                safe_container = re.sub(r'[^a-zA-Z0-9_.-]', '_', container_name)
-                local_archive = tempfile.NamedTemporaryFile(
-                    delete=False, suffix=f"_{safe_container}_{idx}_{ts}.tar"
-                )
+                archive_id = uuid.uuid4().hex
+                local_archive = tempfile.NamedTemporaryFile(delete=False, suffix=".tar")
                 local_archive_path = local_archive.name
                 local_archive.close()
-    
-                source_remote_archive = f"/tmp/dockerpilot_mount_{safe_container}_{idx}_{ts}.tar"
-                target_remote_archive = f"/tmp/dockerpilot_mount_{safe_container}_{idx}_{ts}.tar"
+
+                source_remote_archive = f"/tmp/dockerpilot-mount-source-{archive_id}.tar"
+                target_remote_archive = f"/tmp/dockerpilot-mount-target-{archive_id}.tar"
+                source_attempted = False
+                target_attempted = False
                 archive_size_bytes = 0
-    
+
                 try:
                     # 1) Create archive on source side
                     update_progress(
@@ -1924,23 +1922,27 @@ def create_migration_resource(
                     else:
                         source_archive_path = source_remote_archive
     
+                    source_attempted = source_server is not None
                     if mount_type == 'bind':
                         src_q = shlex.quote(mount_source)
                         archive_q = shlex.quote(source_archive_path)
                         create_cmd = (
                             f"src={src_q}; archive={archive_q}; "
                             "if [ -d \"$src\" ]; then "
-                            "tar -cpf \"$archive\" -C \"$src\" .; "
+                            "tar -cpf \"$archive\" -C \"$src\" . && "
                             "echo '__MOUNT_KIND__:dir'; "
                             "elif [ -f \"$src\" ]; then "
-                            "tar -cpf \"$archive\" -C \"$(dirname \"$src\")\" \"$(basename \"$src\")\"; "
+                            "tar -cpf \"$archive\" -C \"$(dirname \"$src\")\" \"$(basename \"$src\")\" && "
                             "echo '__MOUNT_KIND__:file'; "
                             "else "
                             "echo \"Bind source path not found: $src\" >&2; exit 1; "
                             "fi"
                         )
                         create_output = execute_shell_script_via_ssh(source_server, create_cmd)
-                        bind_kind = 'file' if '__MOUNT_KIND__:file' in (create_output or '') else 'dir'
+                        marker = (create_output or '').strip()
+                        if marker not in ('__MOUNT_KIND__:file', '__MOUNT_KIND__:dir'):
+                            raise RuntimeError('Source bind archive did not report a valid mount kind.')
+                        bind_kind = marker.split(':', 1)[1]
                     else:
                         if not effective_volume:
                             raise Exception(f"Missing volume name/source for mount {mount}")
@@ -1972,18 +1974,10 @@ def create_migration_resource(
                             local_archive_path,
                             progress_callback=download_callback,
                         )
-                        execute_command_via_ssh(
-                            source_server,
-                            f"rm -f {shlex.quote(source_archive_path)}",
-                            check_exit_status=False,
-                        )
-    
-                    if os.path.exists(local_archive_path):
-                        try:
-                            archive_size_bytes = os.path.getsize(local_archive_path)
-                        except Exception:
-                            archive_size_bytes = 0
-    
+                    archive_size_bytes = os.path.getsize(local_archive_path)
+                    if archive_size_bytes == 0:
+                        raise RuntimeError("Source mount archive is empty.")
+
                     # 3) Place archive on target (upload if remote)
                     if target_server is None:
                         target_archive_path = local_archive_path
@@ -1999,6 +1993,7 @@ def create_migration_resource(
                             min(stage_progress + 2, 89),
                             2,
                         )
+                        target_attempted = True
                         self._upload_file_to_server(
                             target_server,
                             local_archive_path,
@@ -2027,33 +2022,19 @@ def create_migration_resource(
                         # Restore bind mounts through docker to avoid direct host FS permission issues
                         # (docker daemon can create/access host path as needed).
                         restore_cmd = (
-                            f"cat {archive_q} | "
                             "docker run --rm -i "
                             f"-v {restore_host_q}:/to "
-                            "alpine sh -c 'cd /to && tar -xpf -'"
+                            f"alpine sh -c 'cd /to && tar -xpf -' < {archive_q}"
                         )
-                        try:
-                            execute_shell_script_via_ssh(target_server, restore_cmd)
-                        except Exception as docker_restore_err:
-                            app.logger.warning(
-                                "Bind mount docker-restore failed, trying legacy restore path "
-                                f"for {restore_host_path}: {docker_restore_err}"
-                            )
-                            target_q = shlex.quote(restore_host_path)
-                            legacy_restore_cmd = (
-                                f"mkdir -p {target_q} && "
-                                f"tar -xpf {archive_q} -C {target_q}"
-                            )
-                            execute_shell_script_via_ssh(target_server, legacy_restore_cmd)
+                        execute_shell_script_via_ssh(target_server, restore_cmd)
                     else:
                         vol_q = shlex.quote(mount.get("copy_target_volume") or effective_volume)
                         archive_q = shlex.quote(target_archive_path)
                         restore_cmd = (
                             f"docker volume create {vol_q} >/dev/null && "
-                            f"cat {archive_q} | "
                             "docker run --rm -i "
                             f"-v {vol_q}:/to "
-                            "alpine sh -c 'cd /to && tar -xpf -'"
+                            f"alpine sh -c 'cd /to && tar -xpf -' < {archive_q}"
                         )
                         execute_shell_script_via_ssh(target_server, restore_cmd)
     
@@ -2074,19 +2055,20 @@ def create_migration_resource(
                     })
                 finally:
                     try:
-                        if os.path.exists(local_archive_path):
-                            os.unlink(local_archive_path)
-                    except Exception:
+                        os.unlink(local_archive_path)
+                    except FileNotFoundError:
                         pass
-                    if target_server is not None:
-                        try:
-                            execute_command_via_ssh(
-                                target_server,
-                                f"rm -f {shlex.quote(target_remote_archive)}",
-                                check_exit_status=False,
-                            )
-                        except Exception:
-                            pass
+                    except Exception as exc:
+                        app.logger.warning("Could not clean local mount archive: %s", _safe_error_message(exc))
+                    for server, path, attempted in (
+                        (source_server, source_remote_archive, source_attempted),
+                        (target_server, target_remote_archive, target_attempted),
+                    ):
+                        if attempted:
+                            try:
+                                execute_command_via_ssh(server, f"rm -f {shlex.quote(path)}")
+                            except Exception as exc:
+                                app.logger.warning("Could not clean remote mount archive: %s", _safe_error_message(exc))
             summary['total_migrated'] = len(summary['migrated'])
             summary['total_skipped'] = len(summary['skipped'])
             return summary

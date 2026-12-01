@@ -1,5 +1,6 @@
 """Existing legacy mount destinations must never be silently reused."""
 import logging
+import shlex
 import subprocess
 import sys
 from datetime import datetime
@@ -24,7 +25,14 @@ def bind(path):
 @pytest.fixture
 def migration():
     docker = Mock(return_value="")
-    shell = Mock(return_value="ABSENT\n")
+    def execute(_target, script):
+        if script.startswith("vol="):
+            archive = next(token.split("=", 1)[1].rstrip(";") for token in shlex.split(script)
+                           if token.startswith("archive="))
+            Path(archive).write_bytes(b"archive")
+        return "ABSENT\n"
+
+    shell = Mock(side_effect=execute)
     resource = create_migration_resource(
         Resource=object, app=SimpleNamespace(logger=logging.getLogger(__name__)),
         request=None, datetime_cls=datetime, migration_progress={}, migration_cancel_flags={},
@@ -75,6 +83,7 @@ def test_exact_volume_match_only(migration):
 @pytest.mark.parametrize("response", ["EXISTS", "", None, "UNKNOWN"])
 def test_bind_collision_prevents_all_archiving(migration, response):
     resource, docker, shell = migration
+    shell.side_effect = None
     shell.return_value = response
     with pytest.raises(RuntimeError, match="Target bind path exists or cannot be verified"):
         resource._migrate_mount_data_between_servers(
