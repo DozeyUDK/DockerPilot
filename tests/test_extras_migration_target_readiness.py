@@ -115,8 +115,8 @@ def test_inspect_failure_and_cancel(ready):
 
 
 @pytest.mark.parametrize("target_id", ["local", "target"])
-@pytest.mark.parametrize("outcome", ["ready", "not_ready", "stop_failure", "keep_source", "preflight_ports", "preflight_arch", "preflight_error", "source_running", "source_restarted", "source_changed_after_copy", "source_stopped", "source_shared_writer", "source_writer_after_copy"])
-def test_cutover_order(monkeypatch, target_id, outcome):
+@pytest.mark.parametrize("outcome", ["ready", "not_ready", "stop_failure", "keep_source", "preflight_ports", "preflight_arch", "preflight_error", "source_running", "source_restarted", "source_changed_after_copy", "source_stopped", "source_shared_writer", "source_writer_after_copy", "source_bind_changed", "journal_write_failed", "journal_success"])
+def test_cutover_order(monkeypatch, tmp_path, target_id, outcome):
     events = []
     source_id = "d" * 64
     attrs = {"Id": source_id, "Image": IMAGE, "Config": {"Image": "test:latest"}}
@@ -154,6 +154,7 @@ def test_cutover_order(monkeypatch, target_id, outcome):
         get_dockerpilot=lambda: SimpleNamespace(client=SimpleNamespace(images=images)),
         execute_command_via_ssh=Mock(), execute_docker_command_via_ssh=remote,
         save_deployment_config=Mock(), infer_port_mapping_for_host_network=Mock(),
+        recovery_journal_dir=tmp_path / "journal" if outcome.startswith("journal_") else None,
     )()
     resource._extract_container_config_from_inspect = Mock(return_value={})
     resource._export_remote_image = Mock(return_value="a" * 64)
@@ -179,7 +180,14 @@ def test_cutover_order(monkeypatch, target_id, outcome):
         }
     resource._check_shared_volume_writers = Mock()
     resource._stopped_source_snapshot = Mock(return_value=("start", "finish", 0))
-    if outcome == "source_shared_writer":
+    if outcome == "source_bind_changed":
+        resource._extract_container_config_from_inspect.return_value = {
+            "mounts": [{"type": "bind", "source": "/srv/data", "destination": "/data"}]
+        }
+        resource._check_shared_volume_writers.side_effect = [
+            {"/srv/data": "/srv/original"}, {"/srv/data": "/srv/replaced"}
+        ]
+    elif outcome == "source_shared_writer":
         resource._check_shared_volume_writers.side_effect = RuntimeError("potential active writer")
     elif outcome == "source_writer_after_copy":
         resource._check_shared_volume_writers.side_effect = [
@@ -212,12 +220,28 @@ def test_cutover_order(monkeypatch, target_id, outcome):
     context = Mock()
     context.cancelled.return_value = False
     context.update_progress.side_effect = lambda stage, *args: events.append(stage) if stage == "completed" else None
+    if outcome == "journal_write_failed":
+        from backend.services.migration_recovery import RecoveryJournal, RecoveryJournalError
+        monkeypatch.setattr(RecoveryJournal, "write", Mock(side_effect=RecoveryJournalError("journal failure")))
     result = resource.execute_migration({
         "container_name": "demo", "source_server_id": "source",
         "target_server_id": target_id, "stop_source": outcome != "keep_source",
         "include_data": outcome.startswith("preflight_") or stateful,
     }, operation_context=context)
-    if outcome.startswith("preflight_"):
+    if outcome == "journal_write_failed":
+        body, status = result
+        assert status == 500
+        assert body["code"] == "RECOVERY_JOURNAL_FAILED"
+        resource._load_remote_image.assert_not_called()
+        context.begin_finalization.assert_not_called()
+        assert events == []
+    elif outcome == "journal_success":
+        assert result["success"] is True
+        payload = json.loads(next((tmp_path / "journal").glob("*.json")).read_text())
+        assert payload["status"] == "completed"
+        assert payload["recovery"]["resources"][-1]["container_id"] == CID
+        assert events == ["run", "verify", "stop", "completed"]
+    elif outcome.startswith("preflight_"):
         body, status = result
         assert status == {"preflight_ports": 409, "preflight_arch": 400, "preflight_error": 500}[outcome]
         assert body["code"] == {"preflight_ports": "TARGET_PORT_CONFLICT",
@@ -226,10 +250,12 @@ def test_cutover_order(monkeypatch, target_id, outcome):
         context.begin_finalization.assert_not_called()
         resource._migrate_mount_data_between_servers.assert_not_called()
         assert events == []
-    elif outcome in ("source_running", "source_restarted", "source_shared_writer"):
+    elif outcome in ("source_running", "source_restarted", "source_shared_writer", "source_bind_changed"):
         body, status = result
         assert status == 409
         assert body["code"] == "SOURCE_DATA_NOT_QUIESCENT"
+        if outcome == "source_bind_changed":
+            assert "Source bind path changed" in body["error"]
         context.begin_finalization.assert_not_called()
         resource._migrate_mount_data_between_servers.assert_not_called()
         assert events == []
@@ -253,4 +279,10 @@ def test_cutover_order(monkeypatch, target_id, outcome):
         body, status = result
         assert status == 500
         assert body["code"] == ("TARGET_NOT_READY" if outcome == "not_ready" else "SOURCE_STOP_UNCONFIRMED")
+        assert body["recovery"]["ownership_confirmed"] is False
+        assert body["recovery"]["resources"] == [
+            {"kind": "image", "reference": IMAGE, "stage": "verified"},
+            {"kind": "container", "reference": "demo", "stage": "id_returned" if outcome == "not_ready" else "verified",
+             "container_id": CID},
+        ]
         assert events == (["run", "verify"] if outcome == "not_ready" else ["run", "verify", "stop"])

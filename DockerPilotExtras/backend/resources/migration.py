@@ -12,6 +12,7 @@ import re
 import shlex
 import subprocess
 import stat
+import tarfile
 import tempfile
 import time
 import uuid
@@ -19,9 +20,24 @@ import uuid
 from backend.security import redact_sensitive_text as _redact_sensitive_text
 from backend.security import safe_error_message as _safe_error_message
 from backend.services.migration_runner import MigrationRunner, MigrationSpec
+from backend.services.migration_recovery import MigrationRecovery, RecoveryJournal, RecoveryJournalError
 
 
 _MAX_SAFE_ERROR_LENGTH = 500
+
+_BIND_SKIP_PREFIXES = (
+    '/proc',
+    '/sys',
+    '/dev',
+    '/run',
+    '/var/run',
+    '/etc/hosts',
+    '/etc/hostname',
+    '/etc/resolv.conf',
+    '/etc/localtime',
+    '/etc/timezone',
+    '/var/run/docker.sock',
+)
 
 # Linux Docker/runc system-path defaults from the Docker Engine HostConfig
 # schema. Only these known baseline restrictions are replayable through Docker
@@ -133,6 +149,7 @@ def create_migration_resource(
     execute_shell_script_via_ssh=None,
     open_ssh_client_for_transfer=None,
     infer_port_mapping_for_host_network,
+    recovery_journal_dir=None,
 ):
     """Return the container migration resource class with injected dependencies."""
 
@@ -308,7 +325,7 @@ def create_migration_resource(
             execute_docker_command_via_ssh(target, shlex.join(["start", container_id]))
             return {"success": True, "container_id": container_id}
 
-        def _create_stopped_copy(self, source, target, config, include_data, image_id, target_engine, check_cancel, update_progress, operation_context):
+        def _create_stopped_copy(self, source, target, config, include_data, image_id, target_engine, check_cancel, update_progress, operation_context, *, recovery=None):
             if self._copy_engine_id(target) != target_engine:
                 raise ValueError("The destination Docker engine changed.")
             self._check_copy_target(target, source.name)
@@ -344,7 +361,7 @@ def create_migration_resource(
             if include_data and mounts:
                 summary = self._migrate_mount_data_between_servers(
                     source.name, {**config, "mounts": mounts}, None, target, check_cancel, update_progress,
-                    source_data_guard=source_data_guard,
+                    source_data_guard=source_data_guard, recovery=recovery,
                 )
                 if summary["total_migrated"] != len(mounts):
                     raise ValueError("One or more named volumes could not be copied.")
@@ -352,12 +369,41 @@ def create_migration_resource(
                 source_data_guard()
             update_progress("creating", 95, "Creating stopped container on target...")
             cmd = self._build_docker_run_command(config, source.name, image_id, create_only=True)
+            if recovery is not None:
+                if not include_data:
+                    for volume in destination_volumes.values():
+                        recovery.record("volume", volume, "attempted")
+                recovery.record("container", source.name, "attempted")
             created_id = execute_docker_command_via_ssh(target, cmd).strip()
             if not re.fullmatch(r"[a-f0-9]{64}", created_id):
                 raise ValueError("Target Docker did not return a container ID.")
+            if recovery is not None:
+                recovery.record("container", source.name, "id_returned", container_id=created_id)
             return {"success": True, "created_container_id": created_id, "target_engine_id": target_engine}
 
         def execute_migration(self, data, *, operation_context=None):
+            """Return bounded recovery observations on unsuccessful operations."""
+            journal = None
+            if recovery_journal_dir is not None:
+                journal = RecoveryJournal(
+                    recovery_journal_dir, data.get("source_server_id", "local"),
+                    data.get("target_server_id"),
+                )
+            recovery = MigrationRecovery(journal)
+            result = self._execute_migration(data, operation_context=operation_context, recovery=recovery)
+            try:
+                recovery.finish(success=isinstance(result, dict) and result.get("success") is True)
+            except RecoveryJournalError:
+                app.logger.error("Could not finalize migration recovery journal.")
+                result = ({"error": "Could not finalize migration recovery journal; manual inspection required.",
+                           "code": "RECOVERY_JOURNAL_FAILED"}, 500)
+            if isinstance(result, tuple) and len(result) >= 2 and result[1] >= 400:
+                report = recovery.report()
+                if report is not None:
+                    result = ({**result[0], "recovery": report}, *result[1:])
+            return result
+
+        def _execute_migration(self, data, *, operation_context=None, recovery):
             """Run the legacy migration without reading Flask request state."""
             try:
                 container_name = data.get('container_name')
@@ -556,7 +602,10 @@ def create_migration_resource(
                     try:
                         baseline = self._stopped_source_snapshot(source_server, source_container_id, image_id)
                         source_volumes = self._source_volume_names(container_config)
-                        self._check_shared_volume_writers(source_server, source_volumes)
+                        source_binds = self._source_bind_paths(container_config)
+                        bind_baseline = self._check_shared_volume_writers(
+                            source_server, source_volumes, bind_paths=source_binds
+                        )
                     except Exception as exc:
                         message = "Source data preflight failed: " + _redact_sensitive_text(exc)
                         update_progress('failed', 0, message)
@@ -566,7 +615,10 @@ def create_migration_resource(
                         check_cancel()
                         if self._stopped_source_snapshot(source_server, source_container_id, image_id) != baseline:
                             raise RuntimeError("Source lifecycle changed during data migration; refusing cutover.")
-                        self._check_shared_volume_writers(source_server, source_volumes)
+                        if self._check_shared_volume_writers(
+                            source_server, source_volumes, bind_paths=source_binds
+                        ) != bind_baseline:
+                            raise RuntimeError("Source bind path changed during data migration.")
 
                 if not copy_only:
                     # Step 1.5: Save deployment config (YAML) for proper container recreation
@@ -731,6 +783,7 @@ def create_migration_resource(
                         if self._archive_sha256(None, image_export_path, check_cancel) != expected_image_sha256:
                             raise RuntimeError("Image archive SHA-256 mismatch before load.")
                         check_cancel()
+                        recovery.record("image", image_id, "attempted")
                         result = subprocess.run(
                             ['docker', 'load', '-i', image_export_path],
                             capture_output=True, text=True, timeout=300
@@ -759,6 +812,7 @@ def create_migration_resource(
                                     )
                                     last_logged_percent = int(percent) // 10
                         
+                        recovery.record("image", image_id, "attempted")
                         self._load_remote_image(
                             target_server, image_export_path, upload_progress,
                             check_cancel, update_progress, expected_sha256=expected_image_sha256,
@@ -766,6 +820,7 @@ def create_migration_resource(
 
                     destination = None if target_server_id == 'local' else target_server
                     self._verify_image_identity(destination, image_id)
+                    recovery.record("image", image_id, "verified")
                     if not copy_only:
                         # Preserve the deployment-config tag even when save fell back to the ID.
                         # The tag is operation-specific and is never used to select the runtime image.
@@ -788,6 +843,7 @@ def create_migration_resource(
                     return self._create_stopped_copy(
                         copy_source, copy_target, copy_config, include_data,
                         image_id, target_engine, check_cancel, update_progress, operation_context,
+                        recovery=recovery,
                     )
 
                 # Step 4: Recheck before any irreversible target-side changes.
@@ -849,7 +905,7 @@ def create_migration_resource(
                             target_server=target_server if target_server_id != 'local' else None,
                             check_cancel=check_cancel,
                             update_progress=update_progress,
-                            source_data_guard=source_data_guard,
+                            source_data_guard=source_data_guard, recovery=recovery,
                         )
     
                         skipped_mounts = migration_summary.get('skipped', []) if isinstance(migration_summary, dict) else []
@@ -989,6 +1045,8 @@ def create_migration_resource(
                         update_progress('failed', 0, conflict)
                         return {'error': conflict}, 409
 
+                    # A lost docker run response does not imply nothing was created.
+                    recovery.record("container", container_name, "attempted")
                     # Execute on target server
                     if target_server_id == 'local':
                         # Local server: execute Docker argv directly; never invoke a shell.
@@ -1048,11 +1106,14 @@ def create_migration_resource(
                                 )
                             ) from ssh_error
                     
+                    if isinstance(created_container_id, str) and re.fullmatch(r"[a-f0-9]{64}", created_container_id):
+                        recovery.record("container", container_name, "id_returned", container_id=created_container_id)
                     update_progress('validating', 94, 'Checking target container readiness before cutover...')
                     try:
                         target_health = self._wait_for_target_ready(
                             target_server, created_container_id, image_id, check_cancel
                         )
+                        recovery.record("container", container_name, "verified", container_id=created_container_id)
                     except Exception as exc:
                         message = (
                             "Target readiness verification failed; source was not stopped. "
@@ -1414,10 +1475,43 @@ def create_migration_resource(
                 raise ValueError("Invalid source volume name.")
             return names
 
-        def _check_shared_volume_writers(self, server, names):
-            """Reject observed active RW users of the exact source named volumes."""
-            if not names:
-                return
+        def _source_bind_paths(self, config):
+            mounts = config.get("mounts") or []
+            paths = (
+                {(m.get("source") or "").strip() for m in mounts
+                 if (m.get("type") or "").strip() == "bind"}
+                if mounts else
+                {str(path).strip() for path in (config.get("volumes") or {})
+                 if str(path).startswith("/")}
+            )
+            return {path for path in paths if path and path != "/"
+                    and not any(path.startswith(prefix) for prefix in _BIND_SKIP_PREFIXES)}
+
+        def _resolve_bind_path(self, server, path):
+            if (not isinstance(path, str) or not path.startswith("/")
+                    or any(char in path for char in ("\n", "\r", "\0"))):
+                raise RuntimeError("Invalid source bind path.")
+            output = execute_command_via_ssh(
+                server, shlex.join(["realpath", "-e", "--", path])
+            )
+            if not isinstance(output, str):
+                raise RuntimeError("Could not resolve source bind path.")
+            resolved = output.removesuffix("\n")
+            if (not resolved.startswith("/") or resolved.startswith("//")
+                    or posixpath.normpath(resolved) != resolved
+                    or any(char in resolved for char in ("\n", "\r", "\0"))):
+                raise RuntimeError("Could not resolve source bind path.")
+            return resolved
+
+        def _bind_paths_overlap(self, first, second):
+            return posixpath.commonpath([first, second]) in (first, second)
+
+        def _check_shared_volume_writers(self, server, names, *, bind_paths=()):
+            """Reject observed active RW users of named volumes or overlapping binds."""
+            resolved = {path: self._resolve_bind_path(server, path) for path in sorted(bind_paths)}
+            if not names and not resolved:
+                return resolved
+            cache = dict(resolved)
             output = execute_docker_command_via_ssh(
                 server, "container ls --all --quiet --no-trunc"
             )
@@ -1457,6 +1551,18 @@ def create_migration_resource(
                     for mount in mounts:
                         if not isinstance(mount, dict) or not isinstance(mount.get("Type"), str):
                             raise RuntimeError("Invalid source mount inventory.")
+                        if mount["Type"] == "bind" and resolved and not stopped and mount.get("RW") is not False:
+                            path = mount.get("Source")
+                            if not isinstance(path, str):
+                                raise RuntimeError("Invalid source bind inventory.")
+                            if path not in cache:
+                                cache[path] = self._resolve_bind_path(server, path)
+                            if any(self._bind_paths_overlap(cache[path], source)
+                                   for source in resolved.values()):
+                                raise RuntimeError(
+                                    f"Source bind mount has a potential active writer "
+                                    f"(container {cid[:12]}); stop shared writers before copying."
+                                )
                         if mount["Type"] != "volume":
                             continue
                         name = mount.get("Name")
@@ -1469,6 +1575,7 @@ def create_migration_resource(
                             )
                 if observed != set(batch):
                     raise RuntimeError("Incomplete source container inspection.")
+            return resolved
 
         def _stopped_source_snapshot(self, server, source_id, image_id):
             """Observe a stopped source by immutable ID and capture lifecycle markers."""
@@ -1891,6 +1998,126 @@ def create_migration_resource(
                 raise RuntimeError("Invalid remote archive SHA-256 response.")
             return match.group(1)
 
+        def _mount_archive_manifest(self, path, check_cancel):
+            """Compare filesystem semantics, not TAR ordering or header encoding."""
+            def member_path(name):
+                if not name or name.startswith("/") or ".." in name.split("/"):
+                    raise RuntimeError("Unsafe mount archive member path.")
+                return posixpath.normpath(name)
+
+            entries = {}
+            links = {}
+            fd = self._open_local_archive(path)
+            with os.fdopen(fd, "rb") as stream, tarfile.open(fileobj=stream, mode="r|") as archive:
+                for member in archive:
+                    check_cancel()
+                    name = member_path(member.name)
+                    if name in entries or name in links:
+                        raise RuntimeError("Duplicate mount archive member.")
+                    metadata = (member.mode & 0o7777, member.uid, member.gid)
+                    if member.isreg():
+                        digest = hashlib.sha256()
+                        payload = archive.extractfile(member)
+                        if payload is None:
+                            raise RuntimeError("Missing mount archive file data.")
+                        with payload:
+                            for chunk in iter(lambda: payload.read(1024 * 1024), b""):
+                                check_cancel()
+                                digest.update(chunk)
+                        entries[name] = ("file", metadata, member.size, digest.hexdigest())
+                    elif member.isdir():
+                        entries[name] = ("dir", metadata)
+                    elif member.issym():
+                        entries[name] = ("symlink", metadata, member.linkname)
+                    elif member.islnk():
+                        links[name] = member_path(member.linkname)
+                    elif member.isfifo():
+                        entries[name] = ("fifo", metadata)
+                    elif member.ischr() or member.isblk():
+                        entries[name] = ("char" if member.ischr() else "block", metadata,
+                                         member.devmajor, member.devminor)
+                    else:
+                        raise RuntimeError("Unsupported mount archive member type.")
+            if not entries:
+                raise RuntimeError("Mount archive contains no filesystem entries.")
+
+            # TAR implementations may choose a different first member for a
+            # hardlink group. Normalize by the set of linked filesystem paths.
+            roots = {}
+            groups = {}
+            for name in links:
+                check_cancel()
+                chain = []
+                seen = set()
+                target = name
+                while target in links and target not in roots:
+                    if target in seen:
+                        raise RuntimeError("Cyclic mount archive hardlink.")
+                    seen.add(target)
+                    chain.append(target)
+                    target = links[target]
+                target = roots.get(target, target)
+                # POSIX hardlinks can reference non-directory inodes, including
+                # symlinks themselves. Preserve the underlying type and metadata.
+                if target not in entries or entries[target][0] not in (
+                    "file", "symlink", "fifo", "char", "block"
+                ):
+                    raise RuntimeError("Invalid mount archive hardlink target.")
+                for item in chain:
+                    roots[item] = target
+                groups.setdefault(target, set()).add(name)
+            for root, group in groups.items():
+                paths = tuple(sorted(group | {root}))
+                record = entries[root] + (paths,)
+                for name in paths:
+                    entries[name] = record
+            return entries
+
+        def _verify_restored_mount(self, target, mount_type, target_source, bind_kind,
+                                   source_manifest, check_cancel):
+            """Read the actual restored filesystem back via a read-only helper."""
+            check_cancel()
+            local_path = self._new_local_archive()
+            remote_path = None
+            try:
+                if target is not None:
+                    remote_path = self._new_remote_archive(target, "mount-verify")
+                path = remote_path or local_path
+                if mount_type == "volume":
+                    self._require_source_volume(target, target_source)
+                    options = ["type=volume", f"source={target_source}", "target=/verify",
+                               "readonly", "volume-nocopy"]
+                    member = "."
+                else:
+                    host_path = (posixpath.dirname(target_source) or "/"
+                                 if bind_kind == "file" else target_source)
+                    options = ["type=bind", f"source={host_path}", "target=/verify", "readonly"]
+                    member = "./" + posixpath.basename(target_source) if bind_kind == "file" else "."
+                # Docker's --mount argument uses CSV quoting.
+                buffer = io.StringIO()
+                csv.writer(buffer, lineterminator="").writerow(options)
+                command = shlex.join([
+                    "docker", "run", "--rm", "--mount", buffer.getvalue(),
+                    "alpine", "tar", "-cpf", "-", "-C", "/verify", member,
+                ])
+                execute_shell_script_via_ssh(target, command + " > " + shlex.quote(path))
+                check_cancel()
+                if remote_path:
+                    self._seal_remote_archive(target, path)
+                    expected = self._archive_sha256(target, path, check_cancel)
+                    self._download_file_from_server(target, path, local_path)
+                    if self._archive_sha256(None, local_path, check_cancel) != expected:
+                        raise RuntimeError("Restore verification archive SHA-256 mismatch.")
+                else:
+                    self._seal_local_archive(local_path)
+                actual = self._mount_archive_manifest(local_path, check_cancel)
+                if actual != source_manifest:
+                    raise RuntimeError("Restored mount contents or metadata differ from source archive.")
+            finally:
+                self._cleanup_local_archive(local_path)
+                if remote_path:
+                    self._cleanup_remote_archive(target, remote_path)
+
         def _migrate_mount_data_between_servers(
             self,
             container_name: str,
@@ -1901,6 +2128,7 @@ def create_migration_resource(
             update_progress,
             *,
             source_data_guard=None,
+            recovery=None,
         ):
             """Migrate mount data (bind mounts + named volumes) from source to target server."""
             import shlex
@@ -1942,19 +2170,7 @@ def create_migration_resource(
                 return summary
     
             # Skip dangerous/system bind mounts.
-            bind_skip_prefixes = (
-                '/proc',
-                '/sys',
-                '/dev',
-                '/run',
-                '/var/run',
-                '/etc/hosts',
-                '/etc/hostname',
-                '/etc/resolv.conf',
-                '/etc/localtime',
-                '/etc/timezone',
-                '/var/run/docker.sock',
-            )
+
     
             transferable = []
             for mount in mounts:
@@ -1974,7 +2190,7 @@ def create_migration_resource(
                         container_config.setdefault('skipped_bind_mounts', []).append(source)
                         record_skip(mount, 'root_path')
                         continue
-                    if any(source.startswith(prefix) for prefix in bind_skip_prefixes):
+                    if any(source.startswith(prefix) for prefix in _BIND_SKIP_PREFIXES):
                         app.logger.info(f"Skipping system bind mount during data migration: {source} -> {destination}")
                         container_config.setdefault('skipped_bind_mounts', []).append(source)
                         record_skip(mount, 'system_path')
@@ -2151,6 +2367,8 @@ def create_migration_resource(
                     if self._archive_sha256(None, local_archive_path, check_cancel) != expected_sha256:
                         raise RuntimeError("Mount archive SHA-256 mismatch after download.")
 
+                    source_manifest = self._mount_archive_manifest(local_archive_path, check_cancel)
+
                     # 3) Place archive on target (upload if remote)
                     if target_server is None:
                         target_archive_path = local_archive_path
@@ -2191,10 +2409,14 @@ def create_migration_resource(
                         min(stage_progress + 4, 89),
                         f"[{idx}/{total}] Restoring data into target mount..."
                     )
+                    recovery_reference = (mount_source if mount_type == "bind"
+                                          else (mount.get("copy_target_volume") or effective_volume))
+                    if recovery is not None:
+                        recovery.record(mount_type, recovery_reference, "attempted")
                     if mount_type == 'bind':
                         target_source = mount_source
                         if bind_kind == 'file':
-                            restore_host_path = os.path.dirname(target_source) or '/'
+                            restore_host_path = posixpath.dirname(target_source) or '/'
                         else:
                             restore_host_path = target_source
                         restore_host_q = shlex.quote(restore_host_path)
@@ -2218,6 +2440,18 @@ def create_migration_resource(
                         )
                         execute_shell_script_via_ssh(target_server, restore_cmd)
     
+                    if recovery is not None:
+                        recovery.record(mount_type, recovery_reference, "restored")
+                    update_progress('migrating_data', 89, f"[{idx}/{total}] Verifying restored mount...")
+                    self._verify_restored_mount(
+                        target_server, mount_type,
+                        mount_source if mount_type == "bind" else (mount.get("copy_target_volume") or effective_volume),
+                        bind_kind if mount_type == "bind" else None,
+                        source_manifest, check_cancel,
+                    )
+                    if recovery is not None:
+                        recovery.record(mount_type, recovery_reference, "verified")
+
                     if mount_type == "volume" and not mount.get("copy_target_volume"):
                         restored_volumes.add(effective_volume)
 

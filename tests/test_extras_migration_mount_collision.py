@@ -43,6 +43,8 @@ def migration():
     )()
     resource._require_source_volume = Mock()
     resource._archive_sha256 = Mock(return_value="a" * 64)
+    resource._mount_archive_manifest = Mock(return_value={"fixture": "archive"})
+    resource._verify_restored_mount = Mock()
     return resource, docker, shell
 
 
