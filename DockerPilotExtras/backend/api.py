@@ -122,6 +122,8 @@ def register_api_routes(
     ContainerMigrationJob,
     MigrationProgress,
     CancelMigration,
+    MigrationRecoveryCollection=None,
+    MigrationRecoveryDetail=None,
     ContainerCopyPlan=None,
     ContainerCopyStart=None,
     SecureDeployDrafts=None,
@@ -194,6 +196,9 @@ def register_api_routes(
         ContainerMigrationJob,
         "/api/containers/migrations/<string:migration_id>",
     )
+    if MigrationRecoveryCollection is not None:
+        api.add_resource(MigrationRecoveryCollection, "/api/containers/migration-recovery")
+        api.add_resource(MigrationRecoveryDetail, "/api/containers/migration-recovery/<string:journal_id>")
     if ContainerCopyPlan is not None:
         api.add_resource(ContainerCopyPlan, "/api/containers/copy-plan")
         api.add_resource(ContainerCopyStart, "/api/containers/migrations/<string:migration_id>/start-copy")
