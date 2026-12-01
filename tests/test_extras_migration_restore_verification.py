@@ -244,3 +244,186 @@ def test_directory_hardlink_still_rejected(resource, tmp_path):
     ])
     with pytest.raises(RuntimeError, match="Invalid mount archive hardlink target"):
         manifest(instance, path)
+
+
+ROOT = (".", "dir", "", 0o755, 1000, 1000)
+
+
+@pytest.mark.parametrize("members", [
+    [ROOT, file("../outside")],
+    [ROOT, file("/outside")],
+    [ROOT, ("link", "symlink", "/outside", 0o777, 1000, 1000)],
+    [ROOT, ("link", "symlink", "../outside", 0o777, 1000, 1000)],
+    [ROOT, ("link", "symlink", "safe", 0o777, 1000, 1000), file("link/data")],
+    [ROOT, file("regular"), file("regular/child")],
+    [ROOT, file("missing-parent/child")],
+    [ROOT, file("x", mode=0o4755)],
+    [ROOT, ("link", "hardlink", "later", 0o644, 1000, 1000), file("later")],
+    [ROOT, file("a"), ("link", "hardlink", "../a", 0o644, 1000, 1000)],
+    [ROOT, file("a"), ("link", "hardlink", "/a", 0o644, 1000, 1000)],
+    [ROOT, ("link", "symlink", "a", 0o777, 1000, 1000),
+     ("alias", "hardlink", "link", 0o777, 1000, 1000), file("alias/child")],
+    [file("missing-root")],
+])
+def test_unsafe_restore_namespace_rejected(resource, tmp_path, members):
+    instance, *_ = resource
+    path = write_archive(tmp_path / "unsafe.tar", members)
+    with pytest.raises(RuntimeError):
+        instance._mount_archive_manifest(str(path), Mock(), restore_scope=".")
+
+
+@pytest.mark.parametrize("members", [
+    [ROOT, file("data")],
+    [file("data"), file("sibling")],
+    [file("different")],
+    [("data", "symlink", "sibling", 0o777, 1000, 1000)],
+    [("data", "fifo", "", 0o600, 1000, 1000)],
+])
+def test_single_file_bind_scope_rejects_other_entries(resource, tmp_path, members):
+    instance, *_ = resource
+    path = write_archive(tmp_path / "unsafe.tar", members)
+    with pytest.raises(RuntimeError, match="Single-file bind"):
+        instance._mount_archive_manifest(str(path), Mock(), restore_scope="data")
+
+
+def test_exact_single_file_bind_is_allowed(resource, tmp_path):
+    instance, *_ = resource
+    path = write_archive(tmp_path / "data.tar", [file("./data")])
+    assert set(instance._mount_archive_manifest(str(path), Mock(), restore_scope="data")) == {"data"}
+
+
+@pytest.mark.parametrize("entry_type", [tarfile.CHRTYPE, tarfile.BLKTYPE, tarfile.CONTTYPE])
+def test_special_device_or_nonstandard_file_rejected(resource, tmp_path, entry_type):
+    instance, *_ = resource
+    path = tmp_path / "special.tar"
+    with tarfile.open(path, "w") as archive:
+        root = tarfile.TarInfo(".")
+        root.type = tarfile.DIRTYPE
+        archive.addfile(root)
+        member = tarfile.TarInfo("special")
+        member.type = entry_type
+        archive.addfile(member)
+    with pytest.raises(RuntimeError, match="Unsupported mount archive entry"):
+        instance._mount_archive_manifest(str(path), Mock(), restore_scope=".")
+
+
+def test_pax_extensions_rejected_for_restore(resource, tmp_path):
+    instance, *_ = resource
+    path = tmp_path / "pax.tar"
+    with tarfile.open(path, "w", format=tarfile.PAX_FORMAT) as archive:
+        root = tarfile.TarInfo(".")
+        root.type = tarfile.DIRTYPE
+        root.pax_headers = {"mtime": "1.5"}
+        archive.addfile(root)
+    with pytest.raises(RuntimeError, match="Unsupported mount archive entry"):
+        instance._mount_archive_manifest(str(path), Mock(), restore_scope=".")
+
+
+def test_safe_relative_links_and_hardlinks_allowed(resource, tmp_path):
+    instance, *_ = resource
+    directory = ("dir", "dir", "", 0o755, 1000, 1000)
+    path = write_archive(tmp_path / "valid.tar", [
+        ROOT, directory, file("dir/data"),
+        ("link", "symlink", "dir/data", 0o777, 1000, 1000),
+        ("alias", "hardlink", "link", 0o777, 1000, 1000),
+        ("hard", "hardlink", "dir/data", 0o644, 1000, 1000),
+    ])
+    result = instance._mount_archive_manifest(str(path), Mock(), restore_scope=".")
+    assert result["link"] == result["alias"]
+    assert result["hard"] == result["dir/data"]
+
+
+def _restore_script(instance, mount_type, target_source, bind_kind, archive_path):
+    command = instance._mount_restore_command(mount_type, target_source, bind_kind, archive_path)
+    argv = shlex.split(command)
+    docker = argv[argv.index("docker", argv.index("&&") + 1):]
+    if docker[:3] == ["docker", "volume", "create"]:
+        docker = docker[docker.index("docker", 1):]
+    assert docker[:2] == ["docker", "run"]
+    assert docker[docker.index("--network") + 1] == "none"
+    assert "--read-only" in docker
+    assert docker[docker.index("--cap-drop") + 1] == "MKNOD"
+    assert docker[docker.index("--security-opt") + 1] == "no-new-privileges"
+    assert "-k" in docker[-3]
+    return docker[docker.index("--mount") + 1], docker[-3]
+
+
+@pytest.mark.parametrize("kind", ["volume", "dir", "file"])
+def test_restore_helper_namespace_and_quoting(resource, tmp_path, kind):
+    import csv
+    instance, *_ = resource
+    target = "data-volume" if kind == "volume" else "/srv/data, with spaces"
+    mount, script = _restore_script(instance, "volume" if kind == "volume" else "bind",
+                                    target, kind, str(tmp_path / "archive.tar"))
+    options = next(csv.reader([mount]))
+    if kind == "volume":
+        assert options == ["type=volume", "source=data-volume", "target=/to", "volume-nocopy"]
+    elif kind == "dir":
+        assert options == ["type=bind", "source=/srv/data, with spaces", "target=/to"]
+    else:
+        assert options == ["type=bind", "source=/srv", "target=/to"]
+        assert "'./data, with spaces'" in script
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="POSIX shell and TAR")
+@pytest.mark.parametrize("existing", [None, "file", "hidden", "dangling"])
+def test_directory_restore_refuses_existing_destination(resource, tmp_path, existing):
+    instance, *_ = resource
+    target = tmp_path / "target"
+    target.mkdir()
+    src = tmp_path / "source"
+    src.mkdir()
+    (src / "data").write_bytes(b"source")
+    archive = tmp_path / "archive.tar"
+    subprocess.run(["tar", "-cpf", str(archive), "-C", str(src), "."], check=True)
+    instance._mount_archive_manifest(str(archive), Mock(), restore_scope=".")
+    if existing == "file":
+        (target / "data").write_bytes(b"existing")
+    elif existing == "hidden":
+        (target / ".hidden").write_bytes(b"existing")
+    elif existing == "dangling":
+        (target / "link").symlink_to("missing")
+    _, script = _restore_script(instance, "volume", "data-volume", None, str(archive))
+    script = script.replace("cd /to", "cd " + shlex.quote(str(target)), 1)
+    with archive.open("rb") as stream:
+        result = subprocess.run(["sh", "-c", script], stdin=stream, capture_output=True)
+    if existing:
+        assert result.returncode != 0
+        assert not (target / "data").exists() or (target / "data").read_bytes() == b"existing"
+    else:
+        assert result.returncode == 0, result.stderr
+        assert (target / "data").read_bytes() == b"source"
+
+
+def test_root_level_file_bind_refused(resource):
+    instance, *_ = resource
+    with pytest.raises(RuntimeError, match="Root-level"):
+        instance._mount_restore_command("bind", "/config", "file", "/tmp/archive.tar")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="POSIX shell and TAR")
+@pytest.mark.parametrize("existing", [None, "file", "symlink"])
+def test_file_restore_never_replaces_sibling_or_existing_target(resource, tmp_path, existing):
+    instance, *_ = resource
+    parent = tmp_path / "target"
+    parent.mkdir()
+    sibling = parent / "sibling"
+    sibling.write_bytes(b"untouched")
+    target = parent / "data"
+    if existing == "file":
+        target.write_bytes(b"existing")
+    elif existing == "symlink":
+        target.symlink_to(sibling)
+    archive = write_archive(tmp_path / "data.tar", [file("./data")])
+    instance._mount_archive_manifest(str(archive), Mock(), restore_scope="data")
+    _, script = _restore_script(instance, "bind", str(target), "file", str(archive))
+    script = script.replace("cd /to", "cd " + shlex.quote(str(parent)), 1)
+    with archive.open("rb") as stream:
+        result = subprocess.run(["sh", "-c", script], stdin=stream, capture_output=True)
+    assert sibling.read_bytes() == b"untouched"
+    if existing:
+        assert result.returncode != 0
+        assert target.is_symlink() if existing == "symlink" else target.read_bytes() == b"existing"
+    else:
+        assert result.returncode == 0, result.stderr
+        assert target.read_bytes() == b"abc"

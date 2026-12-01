@@ -706,3 +706,28 @@ or claim that its check has run. The readiness polling budget remains
 bounded, so slow-starting applications may require manual intervention.
 This concerns runtime migration, not the separate saved deployment YAML
 format. No automatic rollback or target deletion is introduced.
+
+### Mount archive extraction safety
+
+Before upload or restore, the source TAR is validated against its intended
+restore namespace. Directory and volume archives must contain a directory
+root and explicit directory ancestors. A file bind archive must contain
+exactly its expected regular file, without sibling entries or parent
+metadata. Absolute paths, parent traversal, writes beneath non-directory
+entries, forward hardlinks and absolute or parent-relative symlink targets
+are rejected. Safe relative leaf symlinks and in-archive hardlinks remain
+supported. Device nodes, set-ID regular files, sparse and PAX extensions
+are not supported by this conservative restore policy; use a reviewed
+manual migration for these cases.
+
+Restore helpers mount the explicit destination, disable networking, use a
+read-only container root filesystem, drop MKNOD, and enable
+no-new-privileges. They refuse nonempty directory/volume destinations or
+an existing file-bind destination and use TAR's no-overwrite option.
+Generated Copy to Host volume names are also checked for collisions.
+Bind directory creation requires the SSH/local account to have permission
+to create the destination path; root-level file binds require manual
+deployment. These checks reduce extraction risk but are not an atomic
+filesystem sandbox: concurrent host writers, mount aliases, differences
+between TAR implementations and changes between checks remain limitations.
+Failed restores can leave partial data for manual recovery.
