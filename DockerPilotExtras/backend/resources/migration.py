@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import os
@@ -1737,6 +1738,35 @@ def create_migration_resource(
                 if not isinstance(output, str) or output.strip() != "ABSENT":
                     raise RuntimeError("Target bind path exists or cannot be verified; refusing to overwrite: " + path)
 
+        def _require_source_volume(self, server, name):
+            if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]+", name):
+                raise ValueError("Invalid source volume name.")
+            actual = execute_docker_command_via_ssh(
+                server, shlex.join(["volume", "inspect", "--format", "{{.Name}}", name])
+            )
+            if not isinstance(actual, str) or actual.strip() != name:
+                raise RuntimeError("Source volume missing or could not be verified: " + name)
+
+        def _mount_archive_sha256(self, server, path, check_cancel):
+            check_cancel()
+            if server is None or server.get("id") == "local":
+                digest = hashlib.sha256()
+                with open(path, "rb") as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        check_cancel()
+                        digest.update(chunk)
+                return digest.hexdigest()
+            output = execute_command_via_ssh(
+                server, shlex.join(["sha256sum", "--", path])
+            )
+            check_cancel()
+            if not isinstance(output, str):
+                raise RuntimeError("Invalid remote mount archive SHA-256 response.")
+            match = re.fullmatch(r"([0-9a-f]{64}) [ *]" + re.escape(path), output.rstrip("\n"))
+            if not match:
+                raise RuntimeError("Invalid remote mount archive SHA-256 response.")
+            return match.group(1)
+
         def _migrate_mount_data_between_servers(
             self,
             container_name: str,
@@ -1841,6 +1871,14 @@ def create_migration_resource(
             # Preflight every destination before creating any mount archive.
             check_cancel()
             self._check_migration_mount_targets(target_server, transferable)
+            # Verify all source volumes before any archive or destination write.
+            source_volumes = {
+                ((mount.get("name") or "").strip() or (mount.get("source") or "").strip())
+                for mount in transferable if mount["type"].strip() == "volume"
+            }
+            for name in sorted(source_volumes):
+                check_cancel()
+                self._require_source_volume(source_server, name)
             restored_volumes = set()
 
             total = len(transferable)
@@ -1946,16 +1984,22 @@ def create_migration_resource(
                     else:
                         if not effective_volume:
                             raise Exception(f"Missing volume name/source for mount {mount}")
+                        self._require_source_volume(source_server, effective_volume)
                         vol_q = shlex.quote(effective_volume)
                         archive_q = shlex.quote(source_archive_path)
                         create_cmd = (
                             f"vol={vol_q}; archive={archive_q}; "
+                            "docker volume inspect \"$vol\" >/dev/null && "
                             "docker run --rm "
                             "-v \"$vol\":/from:ro "
                             "alpine sh -c 'cd /from && tar -cpf - .' > \"$archive\""
                         )
                         execute_shell_script_via_ssh(source_server, create_cmd)
     
+                    expected_sha256 = self._mount_archive_sha256(
+                        source_server, source_archive_path, check_cancel
+                    )
+
                     # 2) Ensure archive is local (download from source if needed)
                     if source_server is not None:
                         update_progress(
@@ -1977,6 +2021,9 @@ def create_migration_resource(
                     archive_size_bytes = os.path.getsize(local_archive_path)
                     if archive_size_bytes == 0:
                         raise RuntimeError("Source mount archive is empty.")
+
+                    if self._mount_archive_sha256(None, local_archive_path, check_cancel) != expected_sha256:
+                        raise RuntimeError("Mount archive SHA-256 mismatch after download.")
 
                     # 3) Place archive on target (upload if remote)
                     if target_server is None:
@@ -2004,6 +2051,9 @@ def create_migration_resource(
                     # Recheck just before writing, in case the target changed.
                     check_cancel()
                     self._check_migration_mount_targets(target_server, [mount])
+
+                    if self._mount_archive_sha256(target_server, target_archive_path, check_cancel) != expected_sha256:
+                        raise RuntimeError("Mount archive SHA-256 mismatch before restore.")
 
                     # 4) Restore archive on target mount
                     update_progress(
