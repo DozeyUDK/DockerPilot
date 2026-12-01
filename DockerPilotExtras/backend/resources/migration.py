@@ -52,6 +52,13 @@ def _validate_copy_system_paths(host_config):
             raise ValueError("Custom ReadonlyPaths require manual deployment.")
 
 
+def _require_image_id(value):
+    """Only accept the full, immutable Docker image config digest."""
+    if not isinstance(value, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", value):
+        raise ValueError("Source or target Docker did not return a full image ID.")
+    return value
+
+
 def _check_target_disk_space(target_server, file_size, execute_command, logger):
     """Reject known insufficient capacity; preserve best-effort probe failures."""
     try:
@@ -293,7 +300,7 @@ def create_migration_resource(
             if self._copy_engine_id(target) != target_engine:
                 raise ValueError("The destination Docker engine changed.")
             self._check_copy_target(target, source.name)
-            execute_docker_command_via_ssh(target, shlex.join(["image", "inspect", image_id, "--format", "{{.Id}}"]))
+            self._verify_image_identity(target, image_id)
             check_cancel()
             if operation_context is not None:
                 operation_context.begin_finalization()
@@ -431,7 +438,7 @@ def create_migration_resource(
                 
                 # Create export image tag early (needed for deployment config)
                 timestamp = datetime.now().strftime('%Y%m%d%H%M%S')
-                export_image_tag = f"{container_name}_migrated:{timestamp}"
+                export_image_tag = f"{container_name}_migrated:{timestamp}-{uuid.uuid4().hex}"
                 if copy_only:
                     export_image_tag = 'dockerpilot-copy:' + uuid.uuid4().hex
                 
@@ -441,6 +448,7 @@ def create_migration_resource(
                     try:
                         container = copy_source if copy_only else pilot.client.containers.get(container_name)
                         attrs = container.attrs
+                        image_id = _require_image_id(attrs.get("Image"))
                         
                         # Extract image tag
                         image_tag = attrs.get('Config', {}).get('Image', '')
@@ -480,12 +488,8 @@ def create_migration_resource(
                             update_progress('failed', 0, f'Error parsing container configuration: {_redact_sensitive_text(e)}')
                             raise Exception(f"Failed to parse container inspect output as JSON: {_redact_sensitive_text(e)}")
                         
-                        # Extract image tag
-                        image_tag = attrs.get('Config', {}).get('Image', '')
-                        if not image_tag:
-                            image_id = attrs.get('Image', '')
-                            # Try to get image tag from image ID
-                            image_tag = image_id[:12] if image_id else 'unknown'
+                        image_id = _require_image_id(attrs.get('Image'))
+                        image_tag = attrs.get('Config', {}).get('Image') or image_id
                         
                         # Extract configuration from inspect output
                         container_config = self._extract_container_config_from_inspect(attrs)
@@ -569,53 +573,17 @@ def create_migration_resource(
                     
                     try:
                         # Get the image object
-                        source_image = pilot.client.images.get(copy_source.attrs['Image'] if copy_only else image_tag)
-                        image_id = source_image.id
+                        source_image = pilot.client.images.get(image_id)
+                        if source_image.id != image_id:
+                            raise RuntimeError('Source image ID mismatch.')
                         app.logger.info(f"Source image ID: {image_id}, Tags: {source_image.tags}")
                         
                         # Tag the image with export tag
                         app.logger.info(f"Tagging image {image_tag} as {export_image_tag}...")
                         source_image.tag(export_image_tag)
                         
-                        # Give Docker a moment to sync the tag
-                        import time
-                        time.sleep(0.5)
-                        
-                        # Verify the tag was created by checking if image can be retrieved by tag
-                        try:
-                            tagged_image = pilot.client.images.get(export_image_tag)
-                            app.logger.info(f"Successfully tagged image. Image ID: {tagged_image.id}, Tags: {tagged_image.tags}")
-                            
-                            # Verify export_image_tag is in the tags list
-                            if export_image_tag not in tagged_image.tags:
-                                app.logger.warning(f"Tag {export_image_tag} not found in image tags: {tagged_image.tags}")
-                                # Try to use docker tag command as fallback
-                                app.logger.info(f"Trying docker tag command as fallback...")
-                                result = subprocess.run(
-                                    ['docker', 'tag', image_id, export_image_tag],
-                                    capture_output=True,
-                                    text=True,
-                                    timeout=30
-                                )
-                                if result.returncode != 0:
-                                    raise Exception(f"docker tag failed: {result.stderr}")
-                                # Reload image after tagging
-                                tagged_image = pilot.client.images.get(export_image_tag)
-                                app.logger.info(f"Tagged via docker command. Tags: {tagged_image.tags}")
-                        except Exception as e:
-                            app.logger.error("Failed to verify tagged image: %s", _safe_error_message(e))
-                            # Try docker tag command as fallback
-                            app.logger.info(f"Trying docker tag command as fallback...")
-                            result = subprocess.run(
-                                ['docker', 'tag', image_id, export_image_tag],
-                                capture_output=True,
-                                text=True,
-                                timeout=30
-                            )
-                            if result.returncode != 0:
-                                raise Exception(f"Image tag {export_image_tag} was not created successfully: {result.stderr}")
-                            app.logger.info(f"Tagged via docker command successfully")
-                        
+                        self._verify_image_identity(None, image_id, export_image_tag)
+
                         # Save image to tar using image ID (more reliable than tag)
                         # But also include the tag so it's preserved
                         app.logger.info(f"Saving image {export_image_tag} (ID: {image_id}) to {image_export_path.name}...")
@@ -663,9 +631,10 @@ def create_migration_resource(
                         # Tag and save image on remote server
                         execute_docker_command_via_ssh(
                             source_server,
-                            f"tag {image_tag} {export_image_tag}"
+                            shlex.join(["tag", image_id, export_image_tag])
                         )
                         
+                        self._verify_image_identity(source_server, image_id, export_image_tag)
                         app.logger.info(f"Tagged image on remote source with tag: {export_image_tag}")
                         
                         last_download_logged_percent = -1
@@ -701,109 +670,19 @@ def create_migration_resource(
                         return {'error': error_msg}, 500
                 
                 # Step 3: Transfer image to target server
-                if target_server_id == 'local':
-                    # Target is local server
-                    if source_server_id == 'local':
-                        # Both source and target are local - image was already tagged and saved to tar
-                        # Now we need to load it from tar to ensure it's available with the correct tag
+                try:
+                    if target_server_id == 'local':
                         update_progress('loading', 70, 'Loading image on local server...')
                         check_cancel()
-                        try:
-                            # Load image from tar file (even though it's local, we need to ensure tag is correct)
-                            if image_export_path and os.path.exists(image_export_path.name):
-                                result = subprocess.run(
-                                    ['docker', 'load', '-i', image_export_path.name],
-                                    capture_output=True,
-                                    text=True,
-                                    timeout=300
-                                )
-                                if result.returncode != 0:
-                                    raise Exception(f"Failed to load image: {result.stderr}")
-                                
-                                # docker load outputs to stderr, so combine both
-                                load_output = (result.stdout or '') + (result.stderr or '')
-                                app.logger.debug(
-                                    "Local image load completed (stdout_length=%d, stderr_length=%d)",
-                                    len(result.stdout or ''),
-                                    len(result.stderr or ''),
-                                )
-                                
-                                # Verify image was loaded with correct tag
-                                if 'Loaded image:' in load_output:
-                                    for line in load_output.split('\n'):
-                                        if 'Loaded image:' in line:
-                                            loaded_tag = line.split('Loaded image:')[1].strip()
-                                            if loaded_tag:
-                                                app.logger.info(f"Image loaded with tag: {loaded_tag}")
-                                                if export_image_tag not in loaded_tag and container_name in loaded_tag:
-                                                    export_image_tag = loaded_tag
-                                                break
-                                
-                                # Verify image exists
-                                pilot = get_dockerpilot()
-                                images = pilot.client.images.list()
-                                image_found = False
-                                for img in images:
-                                    if export_image_tag in [tag for tag_list in img.tags for tag in tag_list]:
-                                        image_found = True
-                                        app.logger.info(f"Image {export_image_tag} verified locally")
-                                        break
-                                if not image_found:
-                                    raise Exception(f"Image {export_image_tag} not found locally after loading")
-                            else:
-                                raise Exception(f"Image tar file not found: {image_export_path.name if image_export_path else 'None'}")
-                        except Exception as e:
-                            error_msg = f'Failed to load image on local server: {_redact_sensitive_text(e)}'
-                            app.logger.error("Migration error during local image loading: %s", _safe_error_message(e))
-                            update_progress('failed', 0, error_msg)
-                            return {'error': error_msg}, 500
+                        result = subprocess.run(
+                            ['docker', 'load', '-i', image_export_path.name],
+                            capture_output=True, text=True, timeout=300
+                        )
+                        if result.returncode != 0:
+                            raise RuntimeError(f"Failed to load image: {_redact_sensitive_text(result.stderr)}")
                     else:
-                        # Source is remote, target is local. Image was already downloaded in Step 2 into image_export_path.
-                        # Just load it locally (no second download).
-                        update_progress('loading', 70, 'Loading image on local server...')
+                        update_progress('transferring', 50, 'Transferring image to target server...')
                         check_cancel()
-                        
-                        try:
-                            if not image_export_path or not os.path.exists(image_export_path.name):
-                                raise Exception('Image tar not available (export from remote may have failed)')
-                            
-                            result = subprocess.run(
-                                ['docker', 'load', '-i', image_export_path.name],
-                                capture_output=True,
-                                text=True,
-                                timeout=300
-                            )
-                            if result.returncode != 0:
-                                raise Exception(f"Failed to load image: {result.stderr}")
-                            
-                            load_output = result.stdout
-                            app.logger.debug(
-                                "Local image load completed (stdout_length=%d)",
-                                len(load_output or ''),
-                            )
-                            
-                            # Verify image was loaded
-                            if 'Loaded image:' in load_output:
-                                for line in load_output.split('\n'):
-                                    if 'Loaded image:' in line:
-                                        loaded_tag = line.split('Loaded image:')[1].strip()
-                                        if loaded_tag:
-                                            app.logger.info(f"Image loaded with tag: {loaded_tag}")
-                                            if export_image_tag not in loaded_tag and container_name in loaded_tag:
-                                                export_image_tag = loaded_tag
-                                            break
-                        except Exception as e:
-                            error_msg = f'Failed to load image from remote export: {_redact_sensitive_text(e)}'
-                            app.logger.error("Migration error during remote image loading: %s", _safe_error_message(e))
-                            update_progress('failed', 0, error_msg)
-                            return {'error': error_msg}, 500
-                else:
-                    # Target is remote server
-                    update_progress('transferring', 50, f'Transferring image to target server {target_server.get("hostname")}...')
-                    check_cancel()
-                    
-                    app.logger.info(f"Transferring image to target server {target_server.get('hostname')}...")
-                    try:
                         last_logged_percent = -1
                         def upload_progress(transferred, total):
                             nonlocal last_logged_percent
@@ -823,190 +702,38 @@ def create_migration_resource(
                                     )
                                     last_logged_percent = int(percent) // 10
                         
-                        load_output, load_stderr = self._load_remote_image(
+                        self._load_remote_image(
                             target_server, image_export_path.name, upload_progress,
                             check_cancel, update_progress,
                         )
-                        # docker load outputs to stderr, so combine both
-                        combined_output = (load_output or '') + (load_stderr or '')
-                        app.logger.debug(
-                            "Remote image load completed (stdout_length=%d, stderr_length=%d)",
-                            len(load_output or ''),
-                            len(load_stderr or ''),
-                        )
-                        
-                        # Use combined output for parsing
-                        load_output = combined_output
-                        
-                        if copy_only:
-                            os.unlink(image_export_path.name)
-                            return self._create_stopped_copy(
-                                copy_source, copy_target, copy_config, include_data,
-                                image_id, target_engine, check_cancel, update_progress, operation_context,
+
+                    destination = None if target_server_id == 'local' else target_server
+                    self._verify_image_identity(destination, image_id)
+                    if not copy_only:
+                        # Preserve the deployment-config tag even when save fell back to the ID.
+                        # The tag is operation-specific and is never used to select the runtime image.
+                        if destination is None:
+                            get_dockerpilot().client.images.get(image_id).tag(export_image_tag)
+                        else:
+                            execute_docker_command_via_ssh(
+                                destination, shlex.join(["tag", image_id, export_image_tag])
                             )
+                        self._verify_image_identity(destination, image_id, export_image_tag)
+                except Exception as e:
+                    error_msg = f'Failed to transfer or verify image: {_redact_sensitive_text(e)}'
+                    app.logger.error("Migration image verification failed: %s", _safe_error_message(e))
+                    update_progress('failed', 0, error_msg)
+                    return {'error': error_msg}, 500
+                finally:
+                    if os.path.exists(image_export_path.name):
+                        os.unlink(image_export_path.name)
 
-                        # If still no output, check images after load
-                        if not load_output or 'Loaded image:' not in load_output:
-                            app.logger.warning(f"docker load output seems incomplete or empty. Checking images after load...")
-                            # Try to get more info by checking images after load
-                            images_after_load = execute_docker_command_via_ssh(
-                                target_server,
-                                "images --format '{{.Repository}}:{{.Tag}}' --filter 'dangling=false'"
-                            )
-                            app.logger.debug(
-                                "Checked target image inventory after load (output_length=%d)",
-                                len(images_after_load or ''),
-                            )
+                if copy_only:
+                    return self._create_stopped_copy(
+                        copy_source, copy_target, copy_config, include_data,
+                        image_id, target_engine, check_cancel, update_progress, operation_context,
+                    )
 
-                        # After load, verify the image tag exists
-                        # docker load preserves tags, so export_image_tag should be available
-                        loaded_tags = []
-                        try:
-                            # Check what images were loaded - docker load outputs "Loaded image: repo:tag"
-                            if 'Loaded image:' in load_output:
-                                # Extract all loaded image tags
-                                for line in load_output.split('\n'):
-                                    if 'Loaded image:' in line:
-                                        loaded_tag = line.split('Loaded image:')[1].strip()
-                                        if loaded_tag:
-                                            loaded_tags.append(loaded_tag)
-                                            app.logger.info(f"Image loaded with tag: {loaded_tag}")
-
-                                # Try to find matching tag
-                                if loaded_tags:
-                                    # First, try exact match
-                                    if export_image_tag in loaded_tags:
-                                        app.logger.info(f"Found exact match for export_image_tag: {export_image_tag}")
-                                    else:
-                                        # Try to find tag containing container_name
-                                        matching_tag = None
-                                        for tag in loaded_tags:
-                                            if container_name in tag or export_image_tag.split(':')[0] in tag:
-                                                matching_tag = tag
-                                                break
-
-                                        if matching_tag:
-                                            app.logger.info(f"Using matching tag: {matching_tag} (instead of {export_image_tag})")
-                                            export_image_tag = matching_tag
-                                        else:
-                                            # Use first loaded tag as fallback
-                                            app.logger.warning(f"No matching tag found, using first loaded tag: {loaded_tags[0]}")
-                                            export_image_tag = loaded_tags[0]
-                            else:
-                                app.logger.warning(
-                                    "No 'Loaded image:' marker found in docker load output "
-                                    "(output_length=%d)",
-                                    len(load_output or ''),
-                                )
-
-                            # Verify image exists on target with exact tag match
-                            app.logger.info(f"Verifying image {export_image_tag} exists on target server...")
-                            images_output = execute_docker_command_via_ssh(
-                                target_server,
-                                f"images --format '{{{{.Repository}}}}:{{{{.Tag}}}}'"
-                            )
-
-                            # Check if our tag exists in the output
-                            image_found = False
-                            for line in images_output.split('\n'):
-                                line = line.strip()
-                                if line == export_image_tag:
-                                    image_found = True
-                                    app.logger.info(f"Image {export_image_tag} successfully verified on target server")
-                                    break
-
-                            if not image_found:
-                                # Try without tag (just repository)
-                                repo_name = export_image_tag.split(':')[0]
-                                for line in images_output.split('\n'):
-                                    line = line.strip()
-                                    if line.startswith(repo_name + ':'):
-                                        # Found image with same repo but different tag - use it
-                                        app.logger.warning(f"Image {export_image_tag} not found, but found {line}. Using it instead.")
-                                        export_image_tag = line
-                                        image_found = True
-                                        break
-
-                            if not image_found:
-                                # Try to find and retag the loaded image
-                                app.logger.warning(f"Image {export_image_tag} not found after load. Attempting to find and retag...")
-
-                                # Get all images with their IDs
-                                images_with_ids = execute_docker_command_via_ssh(
-                                    target_server,
-                                    "images --format '{{.ID}} {{.Repository}}:{{.Tag}}' --no-trunc"
-                                )
-
-                                # Find the most recently loaded image (should be one of the loaded_tags)
-                                if loaded_tags:
-                                    # Try to find image by matching repository name or by checking if it's untagged
-                                    for line in images_with_ids.split('\n'):
-                                        line = line.strip()
-                                        if not line:
-                                            continue
-                                        parts = line.split(' ', 1)
-                                        if len(parts) == 2:
-                                            img_id = parts[0]
-                                            img_tag = parts[1]
-                                            # Check if this image matches any of our loaded tags or is untagged
-                                            for loaded_tag in loaded_tags:
-                                                if loaded_tag in img_tag or img_tag == '<none>:<none>' or (export_image_tag.split(':')[0] in img_tag and img_tag != '<none>:<none>'):
-                                                    # This might be our image - try to tag it
-                                                    app.logger.info(f"Found potential image ID {img_id[:12]} with tag {img_tag}, retagging as {export_image_tag}...")
-                                                    try:
-                                                        execute_docker_command_via_ssh(
-                                                            target_server,
-                                                            f"tag {img_id} {export_image_tag}"
-                                                        )
-                                                        # Verify the tag was created
-                                                        images_after_retag = execute_docker_command_via_ssh(
-                                                            target_server,
-                                                            f"images --format '{{{{.Repository}}}}:{{{{.Tag}}}}'"
-                                                        )
-                                                        if export_image_tag in images_after_retag:
-                                                            app.logger.info(f"Successfully retagged image as {export_image_tag}")
-                                                            image_found = True
-                                                            break
-                                                    except Exception as retag_error:
-                                                        app.logger.warning(
-                                                            "Failed to retag image: %s",
-                                                            _safe_error_message(retag_error),
-                                                        )
-                                                        continue
-
-                                        if image_found:
-                                            break
-
-                                # If still not found, try to use the first loaded tag
-                                if not image_found:
-                                    if loaded_tags:
-                                        # Use the first loaded tag
-                                        export_image_tag = loaded_tags[0]
-                                        app.logger.warning(f"Using first loaded tag as fallback: {export_image_tag}")
-                                        image_found = True
-                                    else:
-                                        error_msg = f"Image {export_image_tag} was not found on target server after loading. Loaded tags: {loaded_tags}, Available images: {images_output[:500]}"
-                                        app.logger.error(error_msg)
-                                        raise Exception(error_msg)
-
-                        except Exception as e:
-                            error_msg = f"Failed to verify loaded image tag: {_redact_sensitive_text(e)}"
-                            app.logger.error(error_msg)
-                            raise Exception(error_msg)
-
-                        
-                    except Exception as e:
-                        error_msg = f'Failed to transfer image to target: {_redact_sensitive_text(e)}'
-                        app.logger.error("Migration error during image transfer: %s", _safe_error_message(e))
-                        if image_export_path and os.path.exists(image_export_path.name):
-                            os.unlink(image_export_path.name)
-                        update_progress('failed', 0, error_msg)
-                        return {'error': error_msg}, 500
-                
-                # Clean up local tar
-                if os.path.exists(image_export_path.name):
-                    os.unlink(image_export_path.name)
-                
                 # Step 4: Check if container exists on target and remove it if needed
                 update_progress('preparing', 80, 'Preparing target server...')
                 check_cancel()
@@ -1184,64 +911,12 @@ def create_migration_resource(
                 update_progress('creating', 90, 'Creating and starting container on target server...')
                 check_cancel()
                 
-                # Use export_image_tag if available (the one we just loaded), otherwise fallback to original image_tag
-                target_image_tag = export_image_tag if export_image_tag else image_tag
-                
-                # Final verification: Check if image exists on target before creating container
-                app.logger.info(f"Final verification: Checking if image {target_image_tag} exists on target server...")
-                try:
-                    if target_server_id == 'local':
-                        # Local server - use Docker client
-                        pilot = get_dockerpilot()
-                        try:
-                            pilot.client.images.get(target_image_tag)
-                            app.logger.info(f"Image {target_image_tag} verified on local server")
-                        except Exception as e:
-                            # Try to find image by repository name
-                            repo_name = target_image_tag.split(':')[0]
-                            images = pilot.client.images.list(name=repo_name)
-                            if images:
-                                # Use first matching image
-                                found_tag = images[0].tags[0] if images[0].tags else images[0].id
-                                app.logger.warning(f"Image {target_image_tag} not found, but found {found_tag}. Using it instead.")
-                                target_image_tag = found_tag
-                            else:
-                                raise Exception(
-                                    f"Image {target_image_tag} not found on local server: {_redact_sensitive_text(e)}"
-                                )
-                    else:
-                        # Remote server - use docker images command
-                        images_output = execute_docker_command_via_ssh(
-                            target_server,
-                            f"images --format '{{{{.Repository}}}}:{{{{.Tag}}}}'"
-                        )
-                        image_found = False
-                        for line in images_output.split('\n'):
-                            line = line.strip()
-                            if line == target_image_tag:
-                                image_found = True
-                                app.logger.info(f"Image {target_image_tag} verified on remote server")
-                                break
-                        
-                        if not image_found:
-                            # Try to find by repository name
-                            repo_name = target_image_tag.split(':')[0]
-                            for line in images_output.split('\n'):
-                                line = line.strip()
-                                if line.startswith(repo_name + ':'):
-                                    app.logger.warning(f"Image {target_image_tag} not found, but found {line}. Using it instead.")
-                                    target_image_tag = line
-                                    image_found = True
-                                    break
-                            
-                            if not image_found:
-                                raise Exception(f"Image {target_image_tag} not found on target server. Available images: {images_output[:500]}")
-                except Exception as e:
-                    error_msg = f"Image verification failed before container creation: {_redact_sensitive_text(e)}"
-                    app.logger.error(error_msg)
-                    update_progress('failed', 0, error_msg)
-                    return {'error': error_msg}, 500
-                
+                # Always create from the verified immutable image ID, not a mutable tag.
+                target_image_tag = image_id
+                self._verify_image_identity(
+                    None if target_server_id == 'local' else target_server, image_id
+                )
+
                 app.logger.info(f"Creating container on target server using image tag: {target_image_tag}...")
                 try:
                     
@@ -1490,106 +1165,10 @@ def create_migration_resource(
                         len(container_config.get('volumes', {})),
                     )
 
-                    # Final check: Verify image exists right before creating container
-                    app.logger.info(f"Final check: Verifying image {target_image_tag} exists on target server before docker run...")
-                    try:
-                        if target_server_id == 'local':
-                            pilot = get_dockerpilot()
-                            pilot.client.images.get(target_image_tag)
-                            app.logger.info(f"Image {target_image_tag} confirmed on local server")
-                        else:
-                            # Quick check on remote server
-                            repo_name = target_image_tag.split(':')[0]
-                            all_images = execute_docker_command_via_ssh(
-                                target_server,
-                                f"images --format '{{{{.Repository}}}}:{{{{.Tag}}}}'"
-                            )
-                            image_lines = [line.strip() for line in (all_images or '').splitlines() if line.strip()]
-                            images_check = [
-                                line for line in image_lines
-                                if line == target_image_tag or line.startswith(repo_name + ':')
-                            ]
-                            if target_image_tag not in images_check:
-                                # Try to find the image by repository
-                                app.logger.warning(
-                                    "Image %s not found in final check (inventory_length=%d)",
-                                    target_image_tag,
-                                    len(all_images or ''),
-                                )
-                                
-                                # Also get images with IDs to find untagged images
-                                images_with_ids = execute_docker_command_via_ssh(
-                                    target_server,
-                                    "images --format '{{.ID}} {{.Repository}}:{{.Tag}}' --no-trunc"
-                                )
-                                app.logger.debug(
-                                    "Checked target images with IDs (output_length=%d)",
-                                    len(images_with_ids or ''),
-                                )
-                                
-                                # Try to retag if we can find the repository
-                                repo_name = target_image_tag.split(':')[0]
-                                image_found_for_retag = False
-                                
-                                # First, try to find by repository name
-                                for line in all_images.split('\n'):
-                                    line = line.strip()
-                                    if line and line.startswith(repo_name + ':'):
-                                        app.logger.info(f"Retagging {line} to {target_image_tag}...")
-                                        execute_docker_command_via_ssh(
-                                            target_server,
-                                            f"tag {line} {target_image_tag}"
-                                        )
-                                        image_found_for_retag = True
-                                        break
-                                
-                                # If not found, try to find untagged image (might be the one we just loaded)
-                                if not image_found_for_retag:
-                                    for line in images_with_ids.split('\n'):
-                                        line = line.strip()
-                                        if not line:
-                                            continue
-                                        parts = line.split(' ', 1)
-                                        if len(parts) == 2:
-                                            img_id = parts[0]
-                                            img_tag = parts[1]
-                                            # Check if it's an untagged image or matches our repository
-                                            if img_tag == '<none>:<none>' or (repo_name in img_tag and img_tag != '<none>:<none>'):
-                                                app.logger.info(f"Found potential image ID {img_id[:12]} with tag {img_tag}, retagging to {target_image_tag}...")
-                                                try:
-                                                    execute_docker_command_via_ssh(
-                                                        target_server,
-                                                        f"tag {img_id} {target_image_tag}"
-                                                    )
-                                                    # Verify the tag was created
-                                                    verify_output = execute_docker_command_via_ssh(
-                                                        target_server,
-                                                        f"images --format '{{{{.Repository}}}}:{{{{.Tag}}}}'"
-                                                    )
-                                                    verify_lines = {
-                                                        line.strip() for line in (verify_output or '').splitlines() if line.strip()
-                                                    }
-                                                    if target_image_tag in verify_lines:
-                                                        app.logger.info(f"Successfully retagged image as {target_image_tag}")
-                                                        image_found_for_retag = True
-                                                        break
-                                                except Exception as retag_error:
-                                                    app.logger.warning("Failed to retag image %s: %s", img_id[:12], _safe_error_message(retag_error))
-                                                    continue
-                                
-                                if not image_found_for_retag:
-                                    raise Exception(
-                                        f"Could not find or retag image {target_image_tag} on target server"
-                                    )
-                            else:
-                                app.logger.info(f"Image {target_image_tag} confirmed on remote server")
-                    except Exception as verify_error:
-                        app.logger.error(
-                            "Final image verification failed: %s",
-                            _safe_error_message(verify_error),
-                        )
-                        # Don't fail here - try to create container anyway, but log the error
-                    
+                    self._verify_image_identity(
+                        None if target_server_id == 'local' else target_server, image_id
+                    )
+
                     # Execute on target server
                     if target_server_id == 'local':
                         # Local server: execute Docker argv directly; never invoke a shell.
@@ -1978,6 +1557,19 @@ def create_migration_resource(
         def _open_ssh_client_for_transfer(self, server_config):
             """Open a strictly verified SSH client for SFTP transfers."""
             return open_ssh_client_for_transfer(server_config)
+
+        def _verify_image_identity(self, server_config, expected_id, reference=None):
+            expected_id = _require_image_id(expected_id)
+            reference = reference or expected_id
+            if server_config is None:
+                actual_id = get_dockerpilot().client.images.get(reference).id
+            else:
+                actual_id = execute_docker_command_via_ssh(
+                    server_config, shlex.join(["image", "inspect", reference, "--format", "{{.Id}}"])
+                ).strip()
+            if _require_image_id(actual_id) != expected_id:
+                raise RuntimeError("Docker image ID mismatch; refusing migration.")
+            return expected_id
 
         def _export_remote_image(self, server_config, image_tag, local_path,
                                  progress_callback, check_cancel):
