@@ -115,13 +115,17 @@ def test_inspect_failure_and_cancel(ready):
 
 
 @pytest.mark.parametrize("target_id", ["local", "target"])
-@pytest.mark.parametrize("outcome", ["ready", "not_ready", "stop_failure", "keep_source", "preflight_ports", "preflight_arch", "preflight_error", "source_running", "source_restarted", "source_changed_after_copy", "source_stopped", "source_shared_writer", "source_writer_after_copy", "source_bind_changed", "journal_write_failed", "journal_success", "journal_engine_changed", "journal_engine_changed_after_ready", "journal_source_changed", "journal_source_changed_after_ready", "journal_same_engine"])
+@pytest.mark.parametrize("outcome", ["ready", "not_ready", "stop_failure", "keep_source", "preflight_ports", "preflight_arch", "preflight_error", "source_running", "source_restarted", "source_changed_after_copy", "source_stopped", "source_shared_writer", "source_writer_after_copy", "source_bind_changed", "journal_write_failed", "journal_success", "journal_engine_changed", "journal_engine_changed_after_ready", "journal_source_changed", "journal_source_changed_after_ready", "journal_same_engine", "healthcheck_ready", "healthcheck_lost", "healthcheck_exec_override"])
 def test_cutover_order(monkeypatch, tmp_path, target_id, outcome):
     events = []
     engine = ["engine-target"]
     source_engine = ["engine-target" if outcome == "journal_same_engine" else "engine-source"]
     source_id = "d" * 64
     attrs = {"Id": source_id, "Image": IMAGE, "Config": {"Image": "test:latest"}}
+    if outcome.startswith("healthcheck_"):
+        attrs["Config"]["Healthcheck"] = (
+            {"Test": ["CMD", "custom-check"]} if outcome == "healthcheck_exec_override" else _HEALTH
+        )
     def remote(server, command, **kwargs):
         args = shlex.split(command)
         if args[:2] == ["container", "inspect"]:
@@ -136,10 +140,14 @@ def test_cutover_order(monkeypatch, tmp_path, target_id, outcome):
         if args[0] == "ps":
             return ""
         if args[:2] == ["image", "inspect"]:
+            if "{{json .Config.Healthcheck}}" in args:
+                return "null"
             return IMAGE
         if args[0] == "tag":
             return ""
         if args[0] == "run":
+            if outcome.startswith("healthcheck_"):
+                assert "--health-cmd=" + _HEALTH["Test"][1] in args
             events.append("run")
             return CID
         if args[:2] == ["container", "stop"]:
@@ -160,7 +168,8 @@ def test_cutover_order(monkeypatch, tmp_path, target_id, outcome):
         save_deployment_config=Mock(), infer_port_mapping_for_host_network=Mock(),
         recovery_journal_dir=tmp_path / "journal" if outcome.startswith("journal_") else None,
     )()
-    resource._extract_container_config_from_inspect = Mock(return_value={})
+    if not outcome.startswith("healthcheck_"):
+        resource._extract_container_config_from_inspect = Mock(return_value={})
     resource._export_remote_image = Mock(return_value="a" * 64)
     if outcome in ("journal_engine_changed", "journal_source_changed"):
         def export_and_change(*args, **kwargs):
@@ -215,15 +224,19 @@ def test_cutover_order(monkeypatch, tmp_path, target_id, outcome):
     resource._migrate_mount_data_between_servers = Mock(return_value={"skipped": []})
     def subprocess_run(args, **kwargs):
         if args[1] == "run":
+            if outcome.startswith("healthcheck_"):
+                assert "--health-cmd=" + _HEALTH["Test"][1] in args
             events.append("run")
         return SimpleNamespace(returncode=0, stdout=CID, stderr="")
     monkeypatch.setattr(migration.subprocess, "run", subprocess_run)
 
-    def verify(server, container_id, image_id, check_cancel):
+    def verify(server, container_id, image_id, check_cancel, *, expected_healthcheck):
         assert container_id == CID and image_id == IMAGE
         events.append("verify")
-        if outcome == "not_ready":
-            raise RuntimeError("unhealthy")
+        if outcome.startswith("healthcheck_"):
+            assert expected_healthcheck == migration._normalize_healthcheck(_HEALTH)
+        if outcome in ("not_ready", "healthcheck_lost"):
+            raise RuntimeError("unhealthy or missing healthcheck")
         if outcome in ("journal_engine_changed_after_ready", "journal_source_changed_after_ready"):
             (source_engine if outcome == "journal_source_changed_after_ready" else engine)[0] = "different-engine"
         return "healthy"
@@ -246,6 +259,21 @@ def test_cutover_order(monkeypatch, tmp_path, target_id, outcome):
         resource._load_remote_image.assert_not_called()
         context.begin_finalization.assert_not_called()
         assert events == []
+    elif outcome == "healthcheck_exec_override":
+        body, status = result
+        assert status == 400
+        assert body["code"] == "UNSUPPORTED_HEALTHCHECK"
+        resource._export_remote_image.assert_not_called()
+        resource._load_remote_image.assert_not_called()
+        context.begin_finalization.assert_not_called()
+        assert events == []
+    elif outcome == "healthcheck_lost":
+        body, status = result
+        assert status == 500 and body["code"] == "TARGET_NOT_READY"
+        assert events == ["run", "verify"]
+    elif outcome == "healthcheck_ready":
+        assert result["success"] is True
+        assert events == ["run", "verify", "stop", "completed"]
     elif outcome == "journal_same_engine":
         body, status = result
         assert status == 500
@@ -343,3 +371,51 @@ def test_local_engine_cli_sdk_identity(server, sdk_id):
         with pytest.raises(RecoveryJournalError):
             resource._migration_engine_id(server)
     docker.assert_called_once_with(server, "info --format '{{.ID}}'")
+
+
+_HEALTH = {"Test": ["CMD-SHELL", "curl -f localhost"], "Interval": 5_000_000_000}
+
+
+@pytest.mark.parametrize("actual,health,error", [
+    (None, None, "configuration differs"),
+    ({"Test": ["NONE"]}, None, "configuration differs"),
+    ({**_HEALTH, "Retries": 5}, "healthy", "configuration differs"),
+    (_HEALTH, None, "state is missing"),
+    (_HEALTH, "not_configured", "Invalid target container health"),
+])
+def test_expected_runtime_healthcheck_cannot_be_silently_lost(ready, actual, health, error):
+    resource, commands, _ = ready
+    commands.return_value = json.dumps({**snapshot(health), "healthcheck": actual})
+    with pytest.raises(RuntimeError, match=error):
+        resource._wait_for_target_ready(TARGET, CID, IMAGE, Mock(),
+            expected_healthcheck=migration._normalize_healthcheck(_HEALTH))
+    commands.assert_called_once()
+
+
+def test_runtime_healthcheck_waits_for_healthy_and_checks_config(ready):
+    resource, commands, _ = ready
+    commands.side_effect = [
+        json.dumps({**snapshot(health), "healthcheck": _HEALTH})
+        for health in ("starting", "healthy", "healthy")
+    ]
+    assert resource._wait_for_target_ready(TARGET, CID, IMAGE, Mock(),
+        expected_healthcheck=migration._normalize_healthcheck(_HEALTH)) == "healthy"
+
+
+def test_health_state_disappears_between_checks(ready):
+    resource, commands, _ = ready
+    commands.side_effect = [json.dumps(snapshot("starting")), json.dumps(snapshot())]
+    with pytest.raises(RuntimeError, match="disappeared"):
+        resource._wait_for_target_ready(TARGET, CID, IMAGE, Mock())
+
+
+@pytest.mark.parametrize("config", [None, {"Test": ["NONE"]}])
+def test_disabled_healthcheck_preserves_no_health_state(ready, config):
+    resource, commands, _ = ready
+    commands.return_value = json.dumps({**snapshot(), "healthcheck": config})
+    assert resource._wait_for_target_ready(TARGET, CID, IMAGE, Mock(),
+        expected_healthcheck=migration._normalize_healthcheck(config)) == "not_configured"
+    commands.return_value = json.dumps({**snapshot("healthy"), "healthcheck": config})
+    with pytest.raises(RuntimeError, match="Unexpected target healthcheck state"):
+        resource._wait_for_target_ready(TARGET, CID, IMAGE, Mock(),
+            expected_healthcheck=migration._normalize_healthcheck(config))

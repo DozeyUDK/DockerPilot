@@ -1,4 +1,5 @@
 """Copy plan and finalization contracts for the shared migration executor."""
+import json
 import logging
 import shlex
 import sys
@@ -34,6 +35,8 @@ def copy_host():
         assert target == TARGET
         args = shlex.split(command)
         commands.append(args)
+        if args[:2] == ["container", "inspect"]:
+            return json.dumps({"id": DESTINATION, "image": IMAGE, "healthcheck": responses.get("healthcheck")})
         return responses[args[0]]
 
     source = Mock(name="source")
@@ -75,7 +78,7 @@ def test_plan_and_copy_only_create_then_explicitly_start(copy_host):
     result = resource._create_stopped_copy(source, TARGET, config, False, IMAGE, "target-engine",
                                            Mock(), Mock(), progress)
     progress.begin_finalization.assert_called_once_with()
-    create = commands[-1]
+    create = next(cmd for cmd in reversed(commands) if cmd[0] == "create")
     assert create[0] == "create"
     assert "--restart" not in create and "-v" not in create and "--mount" not in create and "-d" not in create
     assert ["-p", "127.0.0.1:1053:53/udp"] == create[create.index("-p"):][:2]
@@ -105,7 +108,7 @@ def test_copy_preserves_source_security_restrictions(copy_host):
     config = resource._copy_configuration(source, TARGET, False)
     resource._create_stopped_copy(source, TARGET, config, False, IMAGE, "target-engine", Mock(), Mock(), Mock())
 
-    create = commands[-1]
+    create = next(cmd for cmd in reversed(commands) if cmd[0] == "create")
     assert "--read-only" in create
     assert [create[index + 1] for index, arg in enumerate(create) if arg == "--cap-drop"] == ["ALL", "NET_RAW"]
 
@@ -129,7 +132,7 @@ def test_copy_named_volumes_use_fresh_destination_names(copy_host, mount_options
     resource._create_stopped_copy(
         source, TARGET, config, include_data, IMAGE, "target-engine", Mock(), Mock(), Mock()
     )
-    create = commands[-1]
+    create = next(cmd for cmd in reversed(commands) if cmd[0] == "create")
     assert "--read-only" in create
     _, source_arg, destination, no_copy, *mode = create[create.index("--mount") + 1].split(",")
     assert destination == "target=/data"
@@ -161,7 +164,7 @@ def test_copy_recreates_tmpfs_with_original_options(copy_host, include_data):
     resource._create_stopped_copy(
         source, TARGET, config, include_data, IMAGE, "target-engine", Mock(), Mock(), Mock()
     )
-    create = commands[-1]
+    create = next(cmd for cmd in reversed(commands) if cmd[0] == "create")
     assert "--read-only" in create
     assert [create[i + 1] for i, arg in enumerate(create) if arg == "--tmpfs"] == [
         "/tmp:rw,noexec,nosuid,size=64m", "/run"
@@ -216,7 +219,7 @@ def test_copy_preserves_supplementary_groups(copy_host):
         Mock(), Mock(), Mock(),
     )
 
-    args = commands[-1]
+    args = next(cmd for cmd in reversed(commands) if cmd[0] == "create")
     assert args[0] == "create"
     assert [args[i + 1] for i, option in enumerate(args) if option == "--group-add"] == [
         "1001", "audio",
@@ -247,3 +250,16 @@ def test_copy_with_data_rejects_shared_writer_before_finalization(copy_host):
     context.begin_finalization.assert_not_called()
     transfer.assert_not_called()
     assert not any(cmd[0] == "create" for cmd in commands)
+
+
+def test_copy_refuses_success_when_runtime_healthcheck_is_lost(copy_host):
+    resource, source, commands, responses = copy_host
+    source.attrs["Config"]["Healthcheck"] = {"Test": ["CMD-SHELL", "true"], "Retries": 3}
+    config = resource._copy_configuration(source, TARGET, False)
+    with pytest.raises(RuntimeError, match="healthcheck configuration"):
+        resource._create_stopped_copy(source, TARGET, config, False, IMAGE, "target-engine", Mock(), Mock(), Mock())
+    create = next(cmd for cmd in commands if cmd[0] == "create")
+    assert "--health-cmd=true" in create
+    assert not any(cmd[0] in ("start", "stop", "rm") for cmd in commands)
+    responses["healthcheck"] = source.attrs["Config"]["Healthcheck"]
+    assert resource._create_stopped_copy(source, TARGET, config, False, IMAGE, "target-engine", Mock(), Mock(), Mock())["success"]

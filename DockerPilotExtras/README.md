@@ -685,3 +685,24 @@ mutation and cutover checkpoints. Older v1 and v2 journals remain readable;
 reconciliation is still a read-only observation of the target, not a source
 ownership proof. These checks are not atomic locks and cannot detect a
 transient engine switch between observations.
+
+### Runtime healthcheck preservation
+
+Migration and Copy to Host recreate the effective source Docker healthcheck,
+including shell-form commands, explicit disabling and interval, timeout,
+retry, start-period and start-interval settings. Durations use integer
+nanoseconds. Exec-form healthchecks are inherited from the immutable image
+only when the argument vector matches exactly; a different runtime exec
+override requires manual deployment because Docker CLI cannot reproduce it.
+Unsupported or malformed configurations fail closed. The destination CLI
+and engine must support the requested healthcheck options (including
+start-interval on sufficiently recent versions).
+
+The classic migration compares the target's inspected healthcheck config
+with the source before cutover, and requires a configured healthcheck to
+actually report healthy. A stopped Copy to Host verifies its created
+container's config before returning success; it does not start the copy
+or claim that its check has run. The readiness polling budget remains
+bounded, so slow-starting applications may require manual intervention.
+This concerns runtime migration, not the separate saved deployment YAML
+format. No automatic rollback or target deletion is introduced.

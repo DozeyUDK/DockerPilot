@@ -73,6 +73,64 @@ def _validate_copy_system_paths(host_config):
             raise ValueError("Custom ReadonlyPaths require manual deployment.")
 
 
+_HEALTHCHECK_UNSPECIFIED = object()
+_HEALTH_DURATIONS = {
+    "Interval": "--health-interval",
+    "Timeout": "--health-timeout",
+    "StartPeriod": "--health-start-period",
+    "StartInterval": "--health-start-interval",
+}
+
+
+def _normalize_healthcheck(value):
+    """Normalize Docker's effective Healthcheck without exposing command text."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) - ({"Test", "Retries"} | set(_HEALTH_DURATIONS)):
+        raise ValueError("Unsupported Docker healthcheck configuration; manual deployment required.")
+    test = value.get("Test")
+    if test is None or test == []:
+        if any(value.get(key, 0) != 0 for key in (*_HEALTH_DURATIONS, "Retries")):
+            raise ValueError("Healthcheck without a test cannot be replayed safely.")
+        return None
+    if (not isinstance(test, list) or not test
+            or any(not isinstance(arg, str) or "\x00" in arg for arg in test)):
+        raise ValueError("Invalid Docker healthcheck test.")
+    if test == ["NONE"]:
+        return {"Test": ["NONE"]}
+    if not ((test[0] == "CMD-SHELL" and len(test) == 2 and test[1].strip())
+            or (test[0] == "CMD" and len(test) >= 2 and test[1])):
+        raise ValueError("Unsupported Docker healthcheck test; manual deployment required.")
+    result = {"Test": list(test)}
+    for key in (*_HEALTH_DURATIONS, "Retries"):
+        number = value.get(key, 0)
+        if type(number) is not int or not 0 <= number <= 2**63 - 1:
+            raise ValueError("Invalid Docker healthcheck timing or retry configuration.")
+        result[key] = number
+    return result
+
+
+def _healthcheck_args(value):
+    health = _normalize_healthcheck(value)
+    if health is None:
+        return []
+    test = health["Test"]
+    if test == ["NONE"]:
+        return ["--no-healthcheck"]
+    args = []
+    if test[0] == "CMD-SHELL":
+        # Docker CLI accepts a shell-form string, never an exec-form array.
+        args.append("--health-cmd=" + test[1])
+    for key, flag in _HEALTH_DURATIONS.items():
+        if health[key]:
+            if health[key] < 1_000_000:
+                raise ValueError("Healthcheck duration below Docker CLI minimum; manual deployment required.")
+            args.extend([flag, str(health[key]) + "ns"])
+    if health["Retries"]:
+        args.extend(["--health-retries", str(health["Retries"])])
+    return args
+
+
 def _require_image_id(value):
     """Only accept the full, immutable Docker image config digest."""
     if not isinstance(value, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", value):
@@ -260,6 +318,7 @@ def create_migration_resource(
             attrs = source.attrs
             host_config = attrs.get("HostConfig") or {}
             config = self._extract_container_config(source)
+            self._validate_healthcheck_replay(config.get("healthcheck"), None, attrs.get("Image"))
             target_platform = execute_docker_command_via_ssh(target, "version --format '{{.Server.Os}}/{{.Server.Arch}}'").strip()
             image = source.image.attrs
             if target_platform != f"{image.get('Os')}/{image.get('Architecture')}":
@@ -336,6 +395,40 @@ def create_migration_resource(
             execute_docker_command_via_ssh(target, shlex.join(["start", container_id]))
             return {"success": True, "container_id": container_id}
 
+        def _validate_healthcheck_replay(self, health, source_server, image_id):
+            """Reject exec overrides that cannot be represented by Docker CLI."""
+            _healthcheck_args(health)
+            if health is None or health["Test"][0] != "CMD":
+                return
+            image_id = _require_image_id(image_id)
+            try:
+                if source_server is None or source_server.get("id") == "local":
+                    raw = get_dockerpilot().client.images.get(image_id).attrs.get("Config", {}).get("Healthcheck")
+                else:
+                    raw = json.loads(execute_docker_command_via_ssh(
+                        source_server, shlex.join(["image", "inspect", "--format", "{{json .Config.Healthcheck}}", image_id])
+                    ))
+                inherited = _normalize_healthcheck(raw)
+            except Exception:
+                raise ValueError("Could not verify inherited exec-form healthcheck; manual deployment required.") from None
+            if inherited is None or inherited["Test"] != health["Test"]:
+                raise ValueError("Runtime exec-form healthcheck cannot be replayed by Docker CLI; manual deployment required.")
+
+        def _verify_created_healthcheck(self, target, container_id, image_id, expected):
+            try:
+                output = execute_docker_command_via_ssh(target, shlex.join([
+                    "container", "inspect", "--format",
+                    '{"id":{{json .Id}},"image":{{json .Image}},"healthcheck":{{json .Config.Healthcheck}}}',
+                    container_id,
+                ]))
+                snapshot = json.loads(output)
+                if (not isinstance(snapshot, dict) or snapshot.get("id") != container_id
+                        or snapshot.get("image") != image_id or "healthcheck" not in snapshot
+                        or _normalize_healthcheck(snapshot["healthcheck"]) != expected):
+                    raise ValueError("mismatch")
+            except Exception:
+                raise RuntimeError("Target container healthcheck configuration could not be verified.") from None
+
         def _create_stopped_copy(self, source, target, config, include_data, image_id, target_engine, check_cancel, update_progress, operation_context, *, recovery=None):
             if self._copy_engine_id(target) != target_engine:
                 raise ValueError("The destination Docker engine changed.")
@@ -390,6 +483,7 @@ def create_migration_resource(
                 raise ValueError("Target Docker did not return a container ID.")
             if recovery is not None:
                 recovery.record("container", source.name, "id_returned", container_id=created_id)
+            self._verify_created_healthcheck(target, created_id, image_id, config.get("healthcheck"))
             return {"success": True, "created_container_id": created_id, "target_engine_id": target_engine}
 
         def execute_migration(self, data, *, operation_context=None):
@@ -606,6 +700,12 @@ def create_migration_resource(
                         return {'error': f'Failed to get container from source server: {safe_error}'}, 500
     
                 recovery.check_engines()
+                try:
+                    self._validate_healthcheck_replay(container_config.get("healthcheck"), source_server, image_id)
+                except ValueError as exc:
+                    message = str(exc)
+                    update_progress('failed', 0, message)
+                    return {'error': message, 'code': 'UNSUPPORTED_HEALTHCHECK'}, 400
                 # Legacy migration has no transactional rollback for existing
                 # containers or their mount data. Refuse replacement before export.
                 conflict = self._migration_target_conflict(target_server, container_name)
@@ -1143,7 +1243,8 @@ def create_migration_resource(
                     update_progress('validating', 94, 'Checking target container readiness before cutover...')
                     try:
                         target_health = self._wait_for_target_ready(
-                            target_server, created_container_id, image_id, check_cancel
+                            target_server, created_container_id, image_id, check_cancel,
+                            expected_healthcheck=container_config.get("healthcheck"),
                         )
                         recovery.record("container", container_name, "verified", container_id=created_container_id)
                     except Exception as exc:
@@ -1267,6 +1368,7 @@ def create_migration_resource(
             
             # Extract command and entrypoint
             container_config = attrs.get('Config', {})
+            config['healthcheck'] = _normalize_healthcheck(container_config.get('Healthcheck'))
             if container_config.get('Cmd'):
                 config['command'] = container_config['Cmd']
             if container_config.get('Entrypoint'):
@@ -1393,6 +1495,7 @@ def create_migration_resource(
             
             # Extract command and entrypoint
             container_config = attrs.get('Config', {})
+            config['healthcheck'] = _normalize_healthcheck(container_config.get('Healthcheck'))
             if container_config.get('Cmd'):
                 config['command'] = container_config['Cmd']
             if container_config.get('Entrypoint'):
@@ -1682,7 +1785,7 @@ def create_migration_resource(
             verify_stopped(inspect_original())
 
         def _wait_for_target_ready(self, target, container_id, image_id, check_cancel,
-                                   *, timeout=120, interval=2):
+                                   *, timeout=120, interval=2, expected_healthcheck=_HEALTHCHECK_UNSPECIFIED):
             """Gate cutover on the exact new container, not its reusable name."""
             if not isinstance(container_id, str) or not re.fullmatch(r"[a-f0-9]{64}", container_id):
                 raise RuntimeError("Target Docker did not return a full container ID.")
@@ -1690,7 +1793,8 @@ def create_migration_resource(
             previous = None
             inspect_format = (
                 '{"id":{{json .Id}},"image":{{json .Image}},'
-                '"restart_count":{{json .RestartCount}},"state":{{json .State}}}'
+                '"restart_count":{{json .RestartCount}},"state":{{json .State}},'
+                '"healthcheck":{{json .Config.Healthcheck}}}'
             )
             while time.monotonic() < deadline:
                 check_cancel()
@@ -1705,6 +1809,13 @@ def create_migration_resource(
                 if (not isinstance(snapshot, dict) or snapshot.get("id") != container_id
                         or snapshot.get("image") != image_id):
                     raise RuntimeError("Target container identity mismatch.")
+                if expected_healthcheck is not _HEALTHCHECK_UNSPECIFIED:
+                    try:
+                        if ("healthcheck" not in snapshot
+                                or _normalize_healthcheck(snapshot["healthcheck"]) != expected_healthcheck):
+                            raise ValueError("mismatch")
+                    except ValueError:
+                        raise RuntimeError("Target healthcheck configuration differs from source.") from None
                 state = snapshot.get("state")
                 if not isinstance(state, dict):
                     raise RuntimeError("Invalid target container state response.")
@@ -1720,6 +1831,18 @@ def create_migration_resource(
                 health = state.get("Health")
                 if "Health" in state and not isinstance(health, dict):
                     raise RuntimeError("Invalid target container health response.")
+                active_expected = (expected_healthcheck is not _HEALTHCHECK_UNSPECIFIED
+                                   and expected_healthcheck is not None
+                                   and expected_healthcheck["Test"] != ["NONE"])
+                if active_expected and health is None:
+                    raise RuntimeError("Expected target healthcheck state is missing.")
+                if (expected_healthcheck is not _HEALTHCHECK_UNSPECIFIED
+                        and not active_expected and health is not None):
+                    raise RuntimeError("Unexpected target healthcheck state.")
+                if health is not None and health.get("Status") not in ("starting", "healthy", "unhealthy"):
+                    raise RuntimeError("Invalid target container health response.")
+                if previous is not None and previous[1] != "not_configured" and health is None:
+                    raise RuntimeError("Target healthcheck state disappeared.")
                 health_status = health.get("Status") if health is not None else "not_configured"
                 if health_status == "unhealthy":
                     raise RuntimeError("Target container is unhealthy; refusing cutover.")
@@ -2707,6 +2830,8 @@ def create_migration_resource(
                     f"image_tag={image_tag}, container_name={container_name}"
                 )
             
+            cmd_parts.extend(_healthcheck_args(config.get('healthcheck')))
+
             # Add restart policy
             if not create_only and config.get('restart_policy') and config['restart_policy'] != 'no':
                 cmd_parts.extend(['--restart', config['restart_policy']])
