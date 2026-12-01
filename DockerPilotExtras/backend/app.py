@@ -1258,6 +1258,7 @@ ContainerMigrate = create_migration_resource(
     ),
     save_deployment_config=save_deployment_config,
     infer_port_mapping_for_host_network=_infer_port_mapping_for_host_network,
+    recovery_journal_dir=app.config["CONFIG_DIR"] / "migration-recovery",
 )
 
 

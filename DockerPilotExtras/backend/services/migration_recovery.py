@@ -1,7 +1,15 @@
 """Bounded recovery observations, never authorization to delete resources."""
 
-from backend.security import redact_sensitive_text
+import json
+import os
 import re
+import stat
+import tempfile
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+from backend.security import redact_sensitive_text
 
 _LIMIT = 128
 _STAGES = {
@@ -48,28 +56,141 @@ def safe_recovery_report(value):
     truncated = value.get("truncated") is True or len(raw) > _LIMIT or len(resources) != len(raw)
     if not resources and not truncated:
         return None
-    return {"resources": resources, "truncated": truncated, "manual_inspection_required": True,
-            "ownership_confirmed": False}
+    result = {"resources": resources, "truncated": truncated, "manual_inspection_required": True,
+              "ownership_confirmed": False}
+    journal_id = value.get("journal_id")
+    if isinstance(journal_id, str) and re.fullmatch(r"[a-f0-9]{32}", journal_id):
+        result["journal_id"] = journal_id
+    return result
+
+
+class RecoveryJournalError(RuntimeError):
+    """The recovery record could not be made durable."""
+
+
+def _private_directory(path):
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode)
+            or getattr(info, "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+        raise RecoveryJournalError("Invalid migration recovery journal directory.")
+    if os.name == "posix" and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
+        raise RecoveryJournalError("Migration recovery journal directory must be private and owned by the backend.")
+
+
+def _sync_directory(path):
+    if os.name == "posix":
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+class RecoveryJournal:
+    """Atomic operation-scoped JSON snapshots in a private local directory.
+
+    Linux/POSIX durability requires a filesystem honoring file and directory
+    fsync. Windows inherits the configured directory's ACL and has no
+    portable directory-fsync API.
+    """
+    def __init__(self, directory, source_server_id, target_server_id):
+        self.directory = Path(directory)
+        self.id = uuid.uuid4().hex
+        self.created_at = datetime.now(timezone.utc).isoformat()
+        self.source_server_id = self._server_id(source_server_id)
+        self.target_server_id = self._server_id(target_server_id)
+
+    @staticmethod
+    def _server_id(value):
+        if (not isinstance(value, str) or not 0 < len(value) <= 128
+                or not re.fullmatch(r"[a-zA-Z0-9_.:-]+", value)
+                or redact_sensitive_text(value) != value):
+            return None
+        return value
+
+    def write(self, report, status):
+        tmp = None
+        try:
+            if self.target_server_id is None or self.source_server_id is None:
+                raise RecoveryJournalError("Migration recovery server identity is invalid.")
+            if status not in ("in_progress", "completed", "failed"):
+                raise RecoveryJournalError("Invalid migration recovery status.")
+            # Existing CONFIG_DIR is provided by the application, not the request.
+            parent = self.directory.parent
+            parent_info = parent.lstat()
+            if (not stat.S_ISDIR(parent_info.st_mode)
+                    or getattr(parent_info, "st_file_attributes", 0)
+                    & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+                    or (os.name == "posix" and
+                        (parent_info.st_uid != os.geteuid() or parent_info.st_mode & 0o022))):
+                raise RecoveryJournalError("Invalid migration recovery configuration directory.")
+            try:
+                self.directory.mkdir(mode=0o700)
+            except FileExistsError:
+                pass
+            _private_directory(self.directory)
+            _sync_directory(parent)
+            path = self.directory / (self.id + ".json")
+            if path.is_symlink():
+                raise RecoveryJournalError("Invalid migration recovery journal path.")
+            payload = {
+                "schema_version": 1, "journal_id": self.id, "status": status,
+                "source_server_id": self.source_server_id,
+                "target_server_id": self.target_server_id,
+                "created_at": self.created_at,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "recovery": report,
+            }
+            fd, tmp = tempfile.mkstemp(prefix=".journal-", suffix=".tmp", dir=self.directory)
+            with os.fdopen(fd, "wb") as stream:
+                if os.name == "posix":
+                    os.fchmod(stream.fileno(), 0o600)
+                stream.write(json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8") + b"\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, path)
+            tmp = None
+            _sync_directory(self.directory)
+        except Exception as exc:
+            raise RecoveryJournalError("Could not persist migration recovery journal.") from exc
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
 
 class MigrationRecovery:
     """Track attempted target writes, even when the response is lost."""
-    def __init__(self):
+    def __init__(self, journal=None):
         self._resources = {}
         self._truncated = False
+        self._journal = journal
+
+    def _persist(self, status):
+        if self._journal is not None:
+            report = self.report()
+            if report is not None:
+                self._journal.write(report, status)
+
+    def finish(self, *, success):
+        self._persist("completed" if success else "failed")
 
     def record(self, kind, reference, stage, *, container_id=None):
         entry = _safe_entry({"kind": kind, "reference": reference, "stage": stage,
                              "container_id": container_id})
-        if entry is None:
+        if entry is None or ((kind, reference) not in self._resources and len(self._resources) >= _LIMIT):
             self._truncated = True
+            self._persist("in_progress")
+            if self._journal is not None:
+                raise RecoveryJournalError("Target resource cannot be recorded in the recovery journal.")
             return
-        key = (kind, reference)
-        if key not in self._resources and len(self._resources) >= _LIMIT:
-            self._truncated = True
-            return
-        self._resources[key] = entry
+        self._resources[(kind, reference)] = entry
+        self._persist("in_progress")
 
     def report(self):
         return safe_recovery_report({"resources": list(self._resources.values()),
-                                     "truncated": self._truncated})
+                                     "truncated": self._truncated,
+                                     "journal_id": self._journal.id if self._journal is not None else None})

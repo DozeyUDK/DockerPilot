@@ -626,3 +626,25 @@ MIT License - see [LICENSE](LICENSE)
 DockerPilot Extras writes structured JSONL application logs to `~/.dockerpilot_extras/logs/extras.jsonl` by default. Console output is intentionally concise; successful GET polling requests are not emitted as access-log entries. Logs rotate locally and can be collected by Grafana Alloy and queried in an existing Loki/Grafana deployment.
 
 See the [Grafana Loki integration guide](docs/observability/grafana-loki.md) for log configuration, permissions, Alloy setup, LogQL examples, and the importable dashboard under `observability/grafana/`.
+
+### Migration recovery journal
+
+Before tracked target mutations, the backend persists a private JSON recovery
+record under `~/.dockerpilot_extras/migration-recovery/<journal_id>.json`.
+A failed migration response (and its async job metadata, while available)
+contains the journal ID. Records also survive backend restarts. Inspect
+`in_progress` records after a crash and `failed` records after an error; neither
+status proves that any listed resource was created by this operation. An
+`attempted` stage can mean a command was never executed or its response was
+lost. Never delete resources solely on the basis of this journal.
+
+The backend writes a temporary file, fsyncs it, atomically replaces the
+previous record and fsyncs the containing directory on POSIX. The journal
+directory must be owned by the backend with no group/other access (0700),
+and files are 0600. A failed journal write blocks the next tracked mutation.
+Windows uses inherited ACLs and does not provide portable directory fsync.
+Power-loss durability depends on the underlying filesystem and storage.
+The journal is an observation log, not a transactional rollback or durable
+job queue. Records are retained; administrators should archive/remove
+reviewed records according to local retention policy. No automated cleanup
+of Docker resources is performed.
