@@ -13,6 +13,7 @@ import shlex
 import subprocess
 import stat
 import tempfile
+import time
 import uuid
 
 from backend.security import redact_sensitive_text as _redact_sensitive_text
@@ -1191,6 +1192,7 @@ def create_migration_resource(
                                     target_arch=target_arch,
                                 )
                             )
+                        created_container_id = (result.stdout or '').strip()
                     else:
                         # Remote server - use SSH
                         app.logger.info(
@@ -1200,6 +1202,7 @@ def create_migration_resource(
                         )
                         try:
                             output = execute_docker_command_via_ssh(target_server, docker_run_cmd)
+                            created_container_id = output.strip() if isinstance(output, str) else None
                             app.logger.debug(
                                 "Remote docker run completed (output_length=%d)",
                                 len(output or ''),
@@ -1217,7 +1220,19 @@ def create_migration_resource(
                                 )
                             ) from ssh_error
                     
-                    update_progress('completed', 100, f'Migration completed successfully! Container {container_name} is running on target server.')
+                    update_progress('validating', 94, 'Checking target container readiness before cutover...')
+                    try:
+                        target_health = self._wait_for_target_ready(
+                            target_server, created_container_id, image_id, check_cancel
+                        )
+                    except Exception as exc:
+                        message = (
+                            "Target readiness verification failed; source was not stopped. "
+                            "Target container and migrated data may remain for manual inspection. "
+                            + _redact_sensitive_text(exc)
+                        )
+                        update_progress('failed', 0, message)
+                        return {'error': message, 'code': 'TARGET_NOT_READY'}, 500
                     
                 except Exception as e:
                     check_cancel()  # Check if it was cancelled
@@ -1245,7 +1260,13 @@ def create_migration_resource(
                             execute_docker_command_via_ssh(source_server, f"stop {container_name}")
                     except Exception as e:
                         app.logger.warning("Failed to stop source container: %s", _safe_error_message(e))
-                
+                        message = "Target verified, but source stop could not be confirmed; manual inspection required."
+                        update_progress('failed', 0, message)
+                        return {'error': message, 'code': 'SOURCE_STOP_UNCONFIRMED',
+                                'created_container_id': created_container_id}, 500
+
+                update_progress('completed', 100, f'Migration completed successfully! Container {container_name} is running on target server.')
+
                 # Clean up progress after success
                 if operation_context is None and container_name in _migration_progress:
                     # Keep progress for a short time to show success message
@@ -1266,6 +1287,8 @@ def create_migration_resource(
                     'source_server': source_server_id,
                     'target_server': target_server_id,
                     'data_migration': migration_summary if include_data else None,
+                    'created_container_id': created_container_id,
+                    'target_health': target_health,
                 }
                 
             except Exception as e:
@@ -1548,6 +1571,61 @@ def create_migration_resource(
         def _open_ssh_client_for_transfer(self, server_config):
             """Open a strictly verified SSH client for SFTP transfers."""
             return open_ssh_client_for_transfer(server_config)
+
+        def _wait_for_target_ready(self, target, container_id, image_id, check_cancel,
+                                   *, timeout=120, interval=2):
+            """Gate cutover on the exact new container, not its reusable name."""
+            if not isinstance(container_id, str) or not re.fullmatch(r"[a-f0-9]{64}", container_id):
+                raise RuntimeError("Target Docker did not return a full container ID.")
+            deadline = time.monotonic() + timeout
+            previous = None
+            inspect_format = (
+                '{"id":{{json .Id}},"image":{{json .Image}},'
+                '"restart_count":{{json .RestartCount}},"state":{{json .State}}}'
+            )
+            while time.monotonic() < deadline:
+                check_cancel()
+                output = execute_docker_command_via_ssh(
+                    target, shlex.join(["container", "inspect", "--format", inspect_format, container_id])
+                )
+                check_cancel()
+                try:
+                    snapshot = json.loads(output)
+                except (TypeError, ValueError):
+                    raise RuntimeError("Invalid target container state response.") from None
+                if (not isinstance(snapshot, dict) or snapshot.get("id") != container_id
+                        or snapshot.get("image") != image_id):
+                    raise RuntimeError("Target container identity mismatch.")
+                state = snapshot.get("state")
+                if not isinstance(state, dict):
+                    raise RuntimeError("Invalid target container state response.")
+                if (state.get("Status") != "running" or state.get("Running") is not True
+                        or any(state.get(key) is not False for key in
+                               ("Restarting", "Paused", "Dead", "OOMKilled"))
+                        or type(snapshot.get("restart_count")) is not int
+                        or snapshot["restart_count"] != 0):
+                    raise RuntimeError("Target container is not stably running; refusing cutover.")
+                started = state.get("StartedAt")
+                if not isinstance(started, str) or not started:
+                    raise RuntimeError("Invalid target container start timestamp.")
+                health = state.get("Health")
+                if "Health" in state and not isinstance(health, dict):
+                    raise RuntimeError("Invalid target container health response.")
+                health_status = health.get("Status") if health is not None else "not_configured"
+                if health_status == "unhealthy":
+                    raise RuntimeError("Target container is unhealthy; refusing cutover.")
+                if health_status not in ("starting", "healthy", "not_configured"):
+                    raise RuntimeError("Invalid target container health response.")
+                if previous is not None and previous[0] != started:
+                    raise RuntimeError("Target container restarted; refusing cutover.")
+                if time.monotonic() >= deadline:
+                    break
+                if (health_status in ("healthy", "not_configured")
+                        and previous == (started, health_status)):
+                    return health_status
+                previous = (started, health_status)
+                time.sleep(min(interval, max(0, deadline - time.monotonic())))
+            raise RuntimeError("Target container readiness timed out; refusing cutover.")
 
         def _migration_target_conflict(self, target, name):
             """Fail closed if the target name is already occupied."""
