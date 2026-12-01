@@ -37,7 +37,7 @@ def migration():
         side_effect=lambda server, remote, local, **kw: Path(local).write_bytes(b"archive"))
     resource._upload_file_to_server = Mock()
     resource._require_source_volume = Mock()
-    resource._mount_archive_sha256 = Mock(return_value="a" * 64)
+    resource._archive_sha256 = Mock(return_value="a" * 64)
     return resource, shell, command
 
 

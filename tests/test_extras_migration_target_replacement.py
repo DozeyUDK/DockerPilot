@@ -59,7 +59,8 @@ def test_existing_target_never_modified(monkeypatch, target_id, phase, include_d
         save_deployment_config=Mock(), infer_port_mapping_for_host_network=Mock(),
     )()
     resource._extract_container_config_from_inspect = Mock(return_value={})
-    resource._export_remote_image = Mock()
+    resource._export_remote_image = Mock(return_value="a" * 64)
+    resource._archive_sha256 = Mock(return_value="a" * 64)
     resource._load_remote_image = Mock()
     resource._migrate_mount_data_between_servers = Mock()
     monkeypatch.setattr(migration.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0, stdout="", stderr="")))

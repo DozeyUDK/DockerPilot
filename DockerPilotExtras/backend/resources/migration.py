@@ -620,6 +620,11 @@ def create_migration_resource(
                                 raise Exception(f"Failed to save image: {result.stderr}")
                             app.logger.warning(f"Saved using image ID instead of tag. Tag may not be preserved.")
                         
+                        if os.path.getsize(image_export_path.name) == 0:
+                            raise RuntimeError("Source image archive is empty.")
+                        expected_image_sha256 = self._archive_sha256(
+                            None, image_export_path.name, check_cancel
+                        )
                         app.logger.info(f"Image saved successfully. File size: {os.path.getsize(image_export_path.name)} bytes")
                     except Exception as e:
                         error_msg = f'Failed to export image: {_redact_sensitive_text(e)}'
@@ -665,7 +670,7 @@ def create_migration_resource(
                                     )
                                     last_download_logged_percent = current_bucket
                         
-                        self._export_remote_image(
+                        expected_image_sha256 = self._export_remote_image(
                             source_server, export_image_tag, image_export_path.name,
                             download_progress, check_cancel,
                         )
@@ -681,6 +686,8 @@ def create_migration_resource(
                 try:
                     if target_server_id == 'local':
                         update_progress('loading', 70, 'Loading image on local server...')
+                        if self._archive_sha256(None, image_export_path.name, check_cancel) != expected_image_sha256:
+                            raise RuntimeError("Image archive SHA-256 mismatch before load.")
                         check_cancel()
                         result = subprocess.run(
                             ['docker', 'load', '-i', image_export_path.name],
@@ -712,7 +719,7 @@ def create_migration_resource(
                         
                         self._load_remote_image(
                             target_server, image_export_path.name, upload_progress,
-                            check_cancel, update_progress,
+                            check_cancel, update_progress, expected_sha256=expected_image_sha256,
                         )
 
                     destination = None if target_server_id == 'local' else target_server
@@ -1581,9 +1588,15 @@ def create_migration_resource(
                     server_config, f"save -o {remote_path} {shlex.quote(image_tag)}"
                 )
                 check_cancel()
+                expected_sha256 = self._archive_sha256(server_config, remote_path, check_cancel)
                 self._download_file_from_server(
                     server_config, remote_path, local_path, progress_callback
                 )
+                if os.path.getsize(local_path) == 0:
+                    raise RuntimeError("Source image archive is empty.")
+                if self._archive_sha256(None, local_path, check_cancel) != expected_sha256:
+                    raise RuntimeError("Image archive SHA-256 mismatch after download.")
+                return expected_sha256
             finally:
                 try:
                     execute_command_via_ssh(
@@ -1594,10 +1607,16 @@ def create_migration_resource(
                                        _safe_error_message(exc))
 
         def _load_remote_image(self, server_config, local_path, progress_callback,
-                               check_cancel, update_progress):
+                               check_cancel, update_progress, *, expected_sha256):
             """Upload and load an operation-owned archive, releasing all resources."""
             file_size = os.path.getsize(local_path)
+            if file_size == 0:
+                raise RuntimeError("Source image archive is empty.")
+            if not isinstance(expected_sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_sha256):
+                raise RuntimeError("Invalid expected image archive SHA-256.")
             check_cancel()
+            if self._archive_sha256(None, local_path, check_cancel) != expected_sha256:
+                raise RuntimeError("Image archive SHA-256 mismatch before upload.")
             _check_target_disk_space(
                 server_config, file_size, execute_command_via_ssh, app.logger
             )
@@ -1646,6 +1665,8 @@ def create_migration_resource(
                 finally:
                     close(ssh)
                 update_progress('loading', 70, 'Loading image on target server...')
+                if self._archive_sha256(server_config, remote_path, check_cancel) != expected_sha256:
+                    raise RuntimeError("Image archive SHA-256 mismatch before load.")
                 check_cancel()
                 return execute_docker_command_via_ssh(
                     server_config, f"load -i {remote_path}", return_stderr=True
@@ -1747,7 +1768,7 @@ def create_migration_resource(
             if not isinstance(actual, str) or actual.strip() != name:
                 raise RuntimeError("Source volume missing or could not be verified: " + name)
 
-        def _mount_archive_sha256(self, server, path, check_cancel):
+        def _archive_sha256(self, server, path, check_cancel):
             check_cancel()
             if server is None or server.get("id") == "local":
                 digest = hashlib.sha256()
@@ -1761,10 +1782,10 @@ def create_migration_resource(
             )
             check_cancel()
             if not isinstance(output, str):
-                raise RuntimeError("Invalid remote mount archive SHA-256 response.")
+                raise RuntimeError("Invalid remote archive SHA-256 response.")
             match = re.fullmatch(r"([0-9a-f]{64}) [ *]" + re.escape(path), output.rstrip("\n"))
             if not match:
-                raise RuntimeError("Invalid remote mount archive SHA-256 response.")
+                raise RuntimeError("Invalid remote archive SHA-256 response.")
             return match.group(1)
 
         def _migrate_mount_data_between_servers(
@@ -1996,7 +2017,7 @@ def create_migration_resource(
                         )
                         execute_shell_script_via_ssh(source_server, create_cmd)
     
-                    expected_sha256 = self._mount_archive_sha256(
+                    expected_sha256 = self._archive_sha256(
                         source_server, source_archive_path, check_cancel
                     )
 
@@ -2022,7 +2043,7 @@ def create_migration_resource(
                     if archive_size_bytes == 0:
                         raise RuntimeError("Source mount archive is empty.")
 
-                    if self._mount_archive_sha256(None, local_archive_path, check_cancel) != expected_sha256:
+                    if self._archive_sha256(None, local_archive_path, check_cancel) != expected_sha256:
                         raise RuntimeError("Mount archive SHA-256 mismatch after download.")
 
                     # 3) Place archive on target (upload if remote)
@@ -2052,7 +2073,7 @@ def create_migration_resource(
                     check_cancel()
                     self._check_migration_mount_targets(target_server, [mount])
 
-                    if self._mount_archive_sha256(target_server, target_archive_path, check_cancel) != expected_sha256:
+                    if self._archive_sha256(target_server, target_archive_path, check_cancel) != expected_sha256:
                         raise RuntimeError("Mount archive SHA-256 mismatch before restore.")
 
                     # 4) Restore archive on target mount
