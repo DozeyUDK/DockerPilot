@@ -262,4 +262,10 @@ def test_cutover_order(monkeypatch, target_id, outcome):
         body, status = result
         assert status == 500
         assert body["code"] == ("TARGET_NOT_READY" if outcome == "not_ready" else "SOURCE_STOP_UNCONFIRMED")
+        assert body["recovery"]["ownership_confirmed"] is False
+        assert body["recovery"]["resources"] == [
+            {"kind": "image", "reference": IMAGE, "stage": "verified"},
+            {"kind": "container", "reference": "demo", "stage": "id_returned" if outcome == "not_ready" else "verified",
+             "container_id": CID},
+        ]
         assert events == (["run", "verify"] if outcome == "not_ready" else ["run", "verify", "stop"])

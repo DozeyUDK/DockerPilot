@@ -203,3 +203,36 @@ def test_copy_volume_verifies_actual_destination_name(migration):
     resource._verify_restored_mount.assert_called_once()
     assert resource._verify_restored_mount.call_args.args[2] == "new-copy-volume"
     assert not archives
+
+
+@pytest.mark.parametrize("failure,stage", [("restore", "attempted"), ("verify", "restored"), (None, "verified")])
+def test_recovery_records_target_mount_stage(migration, failure, stage):
+    from backend.services.migration_recovery import MigrationRecovery
+    resource, _, shell, _, archives = migration
+    ledger = MigrationRecovery()
+    mount = {**volume("source-volume"), "copy_target_volume": "new-copy-volume"}
+    if failure == "restore":
+        original = shell.side_effect
+
+        def fail_restore(server, script):
+            if "tar -xpf" in script:
+                raise RuntimeError("restore failed")
+            return original(server, script)
+        shell.side_effect = fail_restore
+    elif failure == "verify":
+        resource._verify_restored_mount.side_effect = RuntimeError("verify failed")
+
+    def transfer():
+        return resource._migrate_mount_data_between_servers(
+            "demo", {"mounts": [mount]}, SOURCE, TARGET, Mock(), Mock(), recovery=ledger
+        )
+
+    if failure:
+        with pytest.raises(RuntimeError, match=failure):
+            transfer()
+    else:
+        assert transfer()["total_migrated"] == 1
+    assert ledger.report()["resources"] == [
+        {"kind": "volume", "reference": "new-copy-volume", "stage": stage}
+    ]
+    assert not archives

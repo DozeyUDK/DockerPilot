@@ -20,6 +20,7 @@ import uuid
 from backend.security import redact_sensitive_text as _redact_sensitive_text
 from backend.security import safe_error_message as _safe_error_message
 from backend.services.migration_runner import MigrationRunner, MigrationSpec
+from backend.services.migration_recovery import MigrationRecovery
 
 
 _MAX_SAFE_ERROR_LENGTH = 500
@@ -323,7 +324,7 @@ def create_migration_resource(
             execute_docker_command_via_ssh(target, shlex.join(["start", container_id]))
             return {"success": True, "container_id": container_id}
 
-        def _create_stopped_copy(self, source, target, config, include_data, image_id, target_engine, check_cancel, update_progress, operation_context):
+        def _create_stopped_copy(self, source, target, config, include_data, image_id, target_engine, check_cancel, update_progress, operation_context, *, recovery=None):
             if self._copy_engine_id(target) != target_engine:
                 raise ValueError("The destination Docker engine changed.")
             self._check_copy_target(target, source.name)
@@ -359,7 +360,7 @@ def create_migration_resource(
             if include_data and mounts:
                 summary = self._migrate_mount_data_between_servers(
                     source.name, {**config, "mounts": mounts}, None, target, check_cancel, update_progress,
-                    source_data_guard=source_data_guard,
+                    source_data_guard=source_data_guard, recovery=recovery,
                 )
                 if summary["total_migrated"] != len(mounts):
                     raise ValueError("One or more named volumes could not be copied.")
@@ -367,12 +368,29 @@ def create_migration_resource(
                 source_data_guard()
             update_progress("creating", 95, "Creating stopped container on target...")
             cmd = self._build_docker_run_command(config, source.name, image_id, create_only=True)
+            if recovery is not None:
+                if not include_data:
+                    for volume in destination_volumes.values():
+                        recovery.record("volume", volume, "attempted")
+                recovery.record("container", source.name, "attempted")
             created_id = execute_docker_command_via_ssh(target, cmd).strip()
             if not re.fullmatch(r"[a-f0-9]{64}", created_id):
                 raise ValueError("Target Docker did not return a container ID.")
+            if recovery is not None:
+                recovery.record("container", source.name, "id_returned", container_id=created_id)
             return {"success": True, "created_container_id": created_id, "target_engine_id": target_engine}
 
         def execute_migration(self, data, *, operation_context=None):
+            """Return bounded recovery observations on unsuccessful operations."""
+            recovery = MigrationRecovery()
+            result = self._execute_migration(data, operation_context=operation_context, recovery=recovery)
+            if isinstance(result, tuple) and len(result) >= 2 and result[1] >= 400:
+                report = recovery.report()
+                if report is not None:
+                    result = ({**result[0], "recovery": report}, *result[1:])
+            return result
+
+        def _execute_migration(self, data, *, operation_context=None, recovery):
             """Run the legacy migration without reading Flask request state."""
             try:
                 container_name = data.get('container_name')
@@ -752,6 +770,7 @@ def create_migration_resource(
                         if self._archive_sha256(None, image_export_path, check_cancel) != expected_image_sha256:
                             raise RuntimeError("Image archive SHA-256 mismatch before load.")
                         check_cancel()
+                        recovery.record("image", image_id, "attempted")
                         result = subprocess.run(
                             ['docker', 'load', '-i', image_export_path],
                             capture_output=True, text=True, timeout=300
@@ -780,6 +799,7 @@ def create_migration_resource(
                                     )
                                     last_logged_percent = int(percent) // 10
                         
+                        recovery.record("image", image_id, "attempted")
                         self._load_remote_image(
                             target_server, image_export_path, upload_progress,
                             check_cancel, update_progress, expected_sha256=expected_image_sha256,
@@ -787,6 +807,7 @@ def create_migration_resource(
 
                     destination = None if target_server_id == 'local' else target_server
                     self._verify_image_identity(destination, image_id)
+                    recovery.record("image", image_id, "verified")
                     if not copy_only:
                         # Preserve the deployment-config tag even when save fell back to the ID.
                         # The tag is operation-specific and is never used to select the runtime image.
@@ -809,6 +830,7 @@ def create_migration_resource(
                     return self._create_stopped_copy(
                         copy_source, copy_target, copy_config, include_data,
                         image_id, target_engine, check_cancel, update_progress, operation_context,
+                        recovery=recovery,
                     )
 
                 # Step 4: Recheck before any irreversible target-side changes.
@@ -870,7 +892,7 @@ def create_migration_resource(
                             target_server=target_server if target_server_id != 'local' else None,
                             check_cancel=check_cancel,
                             update_progress=update_progress,
-                            source_data_guard=source_data_guard,
+                            source_data_guard=source_data_guard, recovery=recovery,
                         )
     
                         skipped_mounts = migration_summary.get('skipped', []) if isinstance(migration_summary, dict) else []
@@ -1010,6 +1032,8 @@ def create_migration_resource(
                         update_progress('failed', 0, conflict)
                         return {'error': conflict}, 409
 
+                    # A lost docker run response does not imply nothing was created.
+                    recovery.record("container", container_name, "attempted")
                     # Execute on target server
                     if target_server_id == 'local':
                         # Local server: execute Docker argv directly; never invoke a shell.
@@ -1069,11 +1093,14 @@ def create_migration_resource(
                                 )
                             ) from ssh_error
                     
+                    if isinstance(created_container_id, str) and re.fullmatch(r"[a-f0-9]{64}", created_container_id):
+                        recovery.record("container", container_name, "id_returned", container_id=created_container_id)
                     update_progress('validating', 94, 'Checking target container readiness before cutover...')
                     try:
                         target_health = self._wait_for_target_ready(
                             target_server, created_container_id, image_id, check_cancel
                         )
+                        recovery.record("container", container_name, "verified", container_id=created_container_id)
                     except Exception as exc:
                         message = (
                             "Target readiness verification failed; source was not stopped. "
@@ -2088,6 +2115,7 @@ def create_migration_resource(
             update_progress,
             *,
             source_data_guard=None,
+            recovery=None,
         ):
             """Migrate mount data (bind mounts + named volumes) from source to target server."""
             import shlex
@@ -2368,6 +2396,10 @@ def create_migration_resource(
                         min(stage_progress + 4, 89),
                         f"[{idx}/{total}] Restoring data into target mount..."
                     )
+                    recovery_reference = (mount_source if mount_type == "bind"
+                                          else (mount.get("copy_target_volume") or effective_volume))
+                    if recovery is not None:
+                        recovery.record(mount_type, recovery_reference, "attempted")
                     if mount_type == 'bind':
                         target_source = mount_source
                         if bind_kind == 'file':
@@ -2395,6 +2427,8 @@ def create_migration_resource(
                         )
                         execute_shell_script_via_ssh(target_server, restore_cmd)
     
+                    if recovery is not None:
+                        recovery.record(mount_type, recovery_reference, "restored")
                     update_progress('migrating_data', 89, f"[{idx}/{total}] Verifying restored mount...")
                     self._verify_restored_mount(
                         target_server, mount_type,
@@ -2402,6 +2436,8 @@ def create_migration_resource(
                         bind_kind if mount_type == "bind" else None,
                         source_manifest, check_cancel,
                     )
+                    if recovery is not None:
+                        recovery.record(mount_type, recovery_reference, "verified")
 
                     if mount_type == "volume" and not mount.get("copy_target_volume"):
                         restored_volumes.add(effective_volume)
