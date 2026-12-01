@@ -22,7 +22,7 @@ from .errors import VerificationError
 
 
 @dataclass
-class BrokerDozeyguardConfig:
+class BrokerRMGConfig:
     executable: str
     policy_path: str
     expected_binary_sha256: Optional[str] = None
@@ -32,7 +32,7 @@ class BrokerDozeyguardConfig:
     deny_writable_uid: Optional[int] = None
 
 
-def resolve_broker_dozeyguard_config(
+def resolve_broker_rmg_config(
     *,
     executable: Optional[str] = None,
     policy_path: Optional[str] = None,
@@ -41,18 +41,18 @@ def resolve_broker_dozeyguard_config(
     expected_artifact_uid: Optional[int] = None,
     expected_artifact_gid: Optional[int] = None,
     allow_writable_by_uid: Optional[int] = None,
-) -> BrokerDozeyguardConfig:
-    """Resolve broker-owned Dozeyguard paths. Does NOT inherit Flask env vars."""
-    exe = executable or os.environ.get("BROKER_DOZEYGUARD_BIN")
-    policy = policy_path or os.environ.get("BROKER_DOZEYGUARD_POLICY_PATH")
+) -> BrokerRMGConfig:
+    """Resolve broker-owned RMG paths. Does NOT inherit Flask env vars."""
+    exe = executable or os.environ.get("BROKER_RMG_BIN")
+    policy = policy_path or os.environ.get("BROKER_RMG_POLICY_PATH")
     if not exe or not policy:
-        raise VerificationError("broker_dozeyguard_missing", "BROKER_DOZEYGUARD_BIN/POLICY required")
+        raise VerificationError("broker_rmg_missing", "BROKER_RMG_BIN/POLICY required")
     exe_path = Path(exe)
     policy_file = Path(policy)
     if not exe_path.is_file() or not policy_file.is_file():
-        raise VerificationError("broker_dozeyguard_missing", "broker Dozeyguard paths not found")
+        raise VerificationError("broker_rmg_missing", "broker RMG paths not found")
     if exe_path.is_symlink() or policy_file.is_symlink():
-        raise VerificationError("broker_dozeyguard_symlink", "broker Dozeyguard symlink rejected")
+        raise VerificationError("broker_rmg_symlink", "broker RMG symlink rejected")
     # Fail-closed if policy is writable by the untrusted service UID (canary check).
     deny_uid = allow_writable_by_uid
     if deny_uid is not None:
@@ -65,13 +65,13 @@ def resolve_broker_dozeyguard_config(
 
     binary_sha = sha256_hex(exe_path.read_bytes())
     policy_sha = sha256_hex(policy_file.read_bytes())
-    expected_binary = expected_binary_sha256 or os.environ.get("BROKER_DOZEYGUARD_BIN_SHA256")
-    expected_policy = expected_policy_sha256 or os.environ.get("BROKER_DOZEYGUARD_POLICY_SHA256")
+    expected_binary = expected_binary_sha256 or os.environ.get("BROKER_RMG_BIN_SHA256")
+    expected_policy = expected_policy_sha256 or os.environ.get("BROKER_RMG_POLICY_SHA256")
     if expected_binary and expected_binary != binary_sha:
-        raise VerificationError("broker_binary_hash", "broker Dozeyguard checksum mismatch")
+        raise VerificationError("broker_binary_hash", "broker RMG checksum mismatch")
     if expected_policy and expected_policy != policy_sha:
         raise VerificationError("broker_policy_hash", "broker policy checksum mismatch")
-    return BrokerDozeyguardConfig(
+    return BrokerRMGConfig(
         executable=str(exe_path.resolve()),
         policy_path=str(policy_file.resolve()),
         expected_binary_sha256=binary_sha,
@@ -90,10 +90,10 @@ def verify_plan_independent(
     plan: Dict[str, Any],
     approval: Optional[Dict[str, Any]],
     *,
-    dozeyguard_config: BrokerDozeyguardConfig,
+    rmg_config: BrokerRMGConfig,
     now: Optional[datetime] = None,
     require_approval: bool = False,
-    run_dozeyguard,
+    run_rmg,
     normalize_spec_to_compose,
     plan_firewall_actions,
 ) -> Dict[str, Any]:
@@ -165,34 +165,34 @@ def verify_plan_independent(
         raise VerificationError("compose_model_mismatch", "normalized compose model mismatch")
     _stage(stages, "compose_recompute", True)
 
-    report = run_dozeyguard(compose, dozeyguard_config)
+    report = run_rmg(compose, rmg_config)
     summary = report.get("summary") or {}
     result = report.get("result") or {}
-    dg = plan.get("dozeyguard") or {}
+    rmg = plan.get("rmg") or {}
     policy_info = report.get("policy") or {}
-    if int(dg.get("contract_version") or 0) != 1:
-        raise VerificationError("scanner_contract", "unexpected dozeyguard contract in plan")
-    if policy_info.get("sha256") and dg.get("policy_sha256") and policy_info.get("sha256") != dg.get("policy_sha256"):
+    if int(rmg.get("contract_version") or 0) != 1:
+        raise VerificationError("scanner_contract", "unexpected rmg contract in plan")
+    if policy_info.get("sha256") and rmg.get("policy_sha256") and policy_info.get("sha256") != rmg.get("policy_sha256"):
         # Compare against broker-owned scan; client-claimed policy must match fresh scan.
         _stage(stages, "policy_hash", False)
         raise VerificationError("policy_hash_mismatch", "policy hash mismatch")
-    if result.get("result_sha256") != dg.get("result_sha256"):
-        _stage(stages, "dozeyguard_result", False, "forged PASS/result hash")
-        raise VerificationError("dozeyguard_result_mismatch", "dozeyguard result hash mismatch")
+    if result.get("result_sha256") != rmg.get("result_sha256"):
+        _stage(stages, "rmg_result", False, "forged PASS/result hash")
+        raise VerificationError("rmg_result_mismatch", "rmg result hash mismatch")
     exit_code = result.get("exit_code")
-    plan_exit = dg.get("exit_code")
+    plan_exit = rmg.get("exit_code")
     if exit_code is None or plan_exit is None or int(exit_code) != int(plan_exit):
-        _stage(stages, "dozeyguard_exit", False)
-        raise VerificationError("dozeyguard_exit_mismatch", "dozeyguard exit mismatch")
+        _stage(stages, "rmg_exit", False)
+        raise VerificationError("rmg_exit_mismatch", "rmg exit mismatch")
     blocking = int(summary.get("blocking") or 0)
-    plan_blocking = dg.get("blocking_findings")
+    plan_blocking = rmg.get("blocking_findings")
     if plan_blocking is None or blocking != int(plan_blocking):
         _stage(stages, "blocking_findings", False)
         raise VerificationError("blocking_mismatch", "blocking findings mismatch")
     if blocking > 0 or int(exit_code) == 2:
-        _stage(stages, "dozeyguard_policy", False, "blocking findings present")
-        raise VerificationError("dozeyguard_blocking", "blocking Dozeyguard findings")
-    _stage(stages, "dozeyguard_revalidate", True)
+        _stage(stages, "rmg_policy", False, "blocking findings present")
+        raise VerificationError("rmg_blocking", "blocking RMG findings")
+    _stage(stages, "rmg_revalidate", True)
 
     firewall = plan_firewall_actions(source_spec, plan_sha256=recomputed)
     planned = plan.get("firewall") or {}
@@ -228,8 +228,8 @@ def verify_plan_independent(
         "plan_sha256": recomputed,
         "spec_sha256": spec_sha,
         "compose_sha256": compose_sha,
-        "dozeyguard_result_sha256": result.get("result_sha256"),
-        "policy_sha256": policy_info.get("sha256") or dg.get("policy_sha256"),
+        "rmg_result_sha256": result.get("result_sha256"),
+        "policy_sha256": policy_info.get("sha256") or rmg.get("policy_sha256"),
         "stages": [s["name"] for s in stages if s["ok"]],
     }
     broker_sha = sha256_canonical(digest_payload)
@@ -239,7 +239,7 @@ def verify_plan_independent(
         "stages": stages,
         "plan_id": plan.get("plan_id"),
         "plan_sha256": recomputed,
-        "dozeyguard_exit_code": int(result.get("exit_code") or 0),
+        "rmg_exit_code": int(result.get("exit_code") or 0),
         "blocking_findings": blocking,
     }
 

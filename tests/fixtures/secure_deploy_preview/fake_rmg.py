@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fake dozeyguard for Secure Deploy adapter tests (no Docker)."""
+"""Fake rmg for Secure Deploy adapter tests (no Docker)."""
 from __future__ import annotations
 
 import hashlib
@@ -50,7 +50,7 @@ def main() -> int:
     if b"FORCE_ERROR" in raw:
         report = {
             "contract_version": 1,
-            "scanner": {"name": "dozeyguard", "version": "0.0.0-fake"},
+            "scanner": {"name": "rmg", "version": "0.0.0-fake"},
             "input": {"format": "compose-json", "sha256": input_sha, "bytes": len(raw)},
             "policy": {"sha256": "0" * 64, "exceptions_applied": []},
             "summary": {"services": 0, "findings": 0, "blocking": 0, "warnings": 0, "info": 0},
@@ -88,7 +88,7 @@ def main() -> int:
 
     payload = {
         "contract_version": 1,
-        "scanner": {"name": "dozeyguard", "version": "0.0.0-fake"},
+        "scanner": {"name": "rmg", "version": "0.0.0-fake"},
         "input": {"format": "compose-json", "sha256": input_sha, "bytes": len(raw)},
         "policy": {"sha256": "0" * 64, "exceptions_applied": []},
         "summary": {

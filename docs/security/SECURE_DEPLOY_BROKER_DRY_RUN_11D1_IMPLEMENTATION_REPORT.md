@@ -22,7 +22,7 @@ Additive **v1.1** field `source_spec` (+ `contract_extension`) on DeploymentPlan
 
 - Approval state machine + step-up TOTP (rate limit + replay window)
 - Broker protocol schemas + length-prefixed Unix client/server
-- Independent verifier (Spec→Compose→Dozeyguard→firewall)
+- Independent verifier (Spec→Compose→RMG→firewall)
 - `POST .../broker-dry-run` (does not consume approval; no apply)
 - UI: Approve plan + Verify with broker
 - Staged systemd/tmpfiles examples (not installed)
@@ -49,7 +49,7 @@ GIT_PUSHED=false
 | Preview tests | **20** |
 | Contract tests | **28** |
 | Frontend `npm run build` | PASS |
-| Dozeyguard | **39** PASS (fmt/clippy OK) |
+| RMG | **39** PASS (fmt/clippy OK) |
 | Canary socket/process after tests | **ABSENT** |
 
 ## Next

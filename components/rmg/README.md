@@ -1,10 +1,10 @@
-# DozeyGuard
+# RMG (Rust-based Migration Guard)
 
 Offline static policy scanner used by Secure Deploy (DockerPilot).
 
 ## Role
 
-Dozeyguard scans a normalized Compose JSON model against a TOML policy and emits
+RMG scans a normalized Compose JSON model against a TOML policy and emits
 structured findings (DG001–DG026). It is used by:
 
 - DockerPilotExtras Secure Deploy (plan generation / preview)
@@ -14,7 +14,7 @@ It does **not** authorize deployments or talk to the Docker daemon, open `docker
 
 ## Versioning
 
-DozeyGuard follows the DockerPilot monorepo release version. The current release
+RMG follows the DockerPilot monorepo release version. The current release
 train is `0.9.0-pre.3`. Its machine-readable JSON `contract_version` is
 versioned independently and remains contract v1 unless the report schema changes.
 
@@ -32,24 +32,24 @@ See `docs/JSON_CONTRACT_V1.md` for the JSON contract details.
 From the DockerPilot repo root:
 
 ```bash
-cargo fmt --check --manifest-path components/dozeyguard/Cargo.toml
-cargo clippy --manifest-path components/dozeyguard/Cargo.toml --all-targets -- -D warnings
-cargo test --manifest-path components/dozeyguard/Cargo.toml
-cargo build --release --manifest-path components/dozeyguard/Cargo.toml
+cargo fmt --check --manifest-path components/rmg/Cargo.toml
+cargo clippy --manifest-path components/rmg/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path components/rmg/Cargo.toml
+cargo build --release --manifest-path components/rmg/Cargo.toml
 ```
 
-Release binary: `components/dozeyguard/target/release/dozeyguard` (local build only).
+Release binary: `components/rmg/target/release/rmg` (local build only).
 
 **Do not commit `target/`.** It is gitignored.
 
 ## Integration with root broker
 
 `tools/secure_deploy/build_root_broker_staging.py` builds the release binary from
-`components/dozeyguard` (or `DOZEYGUARD_SRC` override) and stages it under
-`/usr/libexec/dockerpilot-secure-broker/bin/dozeyguard` in the install bundle.
+`components/rmg` (or `RMG_SRC` override) and stages it under
+`/usr/libexec/dockerpilot-secure-broker/bin/rmg` in the install bundle.
 
 Runtime broker and Extras adapter must use an **installed / staged binary** path
-(`DOZEYGUARD_BIN` / broker config), never `components/dozeyguard/target/...`.
+(`RMG_BIN` / broker config), never `components/rmg/target/...`.
 
 ## Known follow-ups
 

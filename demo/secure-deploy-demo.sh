@@ -49,10 +49,10 @@ run_scenario() {
 }
 
 echo "[secure-deploy-demo] sandboxed regression demo"
-echo "[secure-deploy-demo] temporary state + fake DozeyGuard; no Docker apply or privileged host changes"
+echo "[secure-deploy-demo] temporary state + fake RMG; no Docker apply or privileged host changes"
 
 run_scenario \
-  "1/3 Broker revalidation rejects forged DozeyGuard results and revoked approvals" \
+  "1/3 Broker revalidation rejects forged RMG results and revoked approvals" \
   "tests/test_secure_deploy_broker_dry_run.py::test_broker_canary_dry_run"
 
 run_scenario \

@@ -18,7 +18,7 @@ Assume an attacker has arbitrary code execution as dockerpilot-extras and can:
 
 - read and modify Extras-owned files, process memory, and local approval metadata;
 - call every endpoint and broker operation exposed to the Extras UID;
-- fabricate plans, hashes, DozeyGuard result metadata, and approval-shaped JSON;
+- fabricate plans, hashes, RMG result metadata, and approval-shaped JSON;
 - bypass the Extras HTTP authentication, CSRF, and step-up TOTP implementation;
 - replay any data available to the Extras process.
 
@@ -43,7 +43,7 @@ The Secure Deploy profile must not give the Extras service account membership in
 
 ### 3.2 Privileged broker
 
-The broker is the privileged enforcement point. It owns its configuration, approval ledger, staged canary bundles, execution ledger, audit records, and trusted DozeyGuard artifacts.
+The broker is the privileged enforcement point. It owns its configuration, approval ledger, staged canary bundles, execution ledger, audit records, and trusted RMG artifacts.
 
 The broker has Docker daemon access for the fixed canary workflow. A process that can control the Docker daemon can generally reach host-level authority. Therefore, compromise of the broker is treated as compromise of the Docker trust boundary.
 
@@ -76,7 +76,7 @@ The root broker is the only component in this profile that needs Docker daemon a
 
 ## 4. Plan and policy verification
 
-The broker does not trust client-provided plan status, hashes, DozeyGuard findings, or firewall actions.
+The broker does not trust client-provided plan status, hashes, RMG findings, or firewall actions.
 
 Before authorizing the constrained workflow, it independently:
 
@@ -85,15 +85,15 @@ Before authorizing the constrained workflow, it independently:
 3. recomputes the canonical plan_sha256;
 4. checks plan expiry;
 5. validates the source spec and recomputes the normalized Compose model and its digest;
-6. runs the broker-owned DozeyGuard executable against the recomputed Compose model;
-7. compares the fresh DozeyGuard result, exit code, blocking finding count, and policy identity with the plan;
+6. runs the broker-owned RMG executable against the recomputed Compose model;
+7. compares the fresh RMG result, exit code, blocking finding count, and policy identity with the plan;
 8. recomputes firewall semantics and compares the planned actions.
 
 The plan hash covers security-relevant plan content, including expires_at. Changing plan expiry without generating a new hash therefore invalidates the plan identity and any approval bound to the previous hash.
 
-The broker uses BROKER_DOZEYGUARD_* configuration, not the Flask/Extras DOZEYGUARD_* environment. The executable and policy are broker-owned artifacts. The hardened path pins verified file descriptors and validates ownership, mode, and configuration path trust before use.
+The broker uses BROKER_RMG_* configuration, not the Flask/Extras RMG_* environment. The executable and policy are broker-owned artifacts. The hardened path pins verified file descriptors and validates ownership, mode, and configuration path trust before use.
 
-DozeyGuard is an offline scanner. It does not access Docker, apply firewall rules, execute containers, or materialize secrets.
+RMG is an offline scanner. It does not access Docker, apply firewall rules, execute containers, or materialize secrets.
 
 ## 5. Broker-owned approval v2
 
@@ -166,4 +166,4 @@ The repository contains systemd unit templates and staging/installation tooling.
 - [Security invariants](SECURITY_INVARIANTS.md)
 - [Adversarial test plan](ADVERSARIAL_TEST_PLAN.md)
 - [Systemd hardening](ROOT_BROKER_SYSTEMD_HARDENING.md)
-- [DozeyGuard](../../components/dozeyguard/README.md)
+- [RMG](../../components/rmg/README.md)

@@ -29,7 +29,7 @@ The finding sections below are preserved as evidence from the original audit bas
 
 - **F-01 / INV-01:** agent-safe mutation isolation merged in PR #57 (`ace7b3498faa6749185d03a00e4d76f051de6e2b`). Direct mutation remains available outside the agent-safe profile by design.
 - **F-06 / INV-04:** plan-level `expires_at` is bound into `plan_sha256` after PR #59 (`345f646b0abe0b83a38c57046f393b8d5fbae9f3`), and the live canary path now rechecks immutable plan expiry immediately before Docker execution.
-- **F-07 / INV-11:** verified open-file-descriptor pinning for the broker-owned DozeyGuard binary/policy and the AT-22 atomic-replacement regression merged in PR #60 (`c76bbf995a4eaa1c94fe29975484a6f5af5bce3c`).
+- **F-07 / INV-11:** verified open-file-descriptor pinning for the broker-owned RMG binary/policy and the AT-22 atomic-replacement regression merged in PR #60 (`c76bbf995a4eaa1c94fe29975484a6f5af5bce3c`).
 - **F-04 / AT-23:** root-owner/mode/parent-chain checks and same-FD parsing for root broker runtime config merged in PR #61.
 - **F-02 / INV-09:** broker-owned approval authority core merged in PR #62 and live approver-channel enforcement merged in PR #63. Client-supplied approval JSON is no longer authority for v2; `approval_id` resolves broker-owned state with `SO_PEERCRED` approver provenance.
 
@@ -60,7 +60,7 @@ DockerPilot MCP or DockerPilot Extras
 Secure Deploy broker
 (root; Docker socket reachable; separate trust domain)
         |
-        +--> broker-owned DozeyGuard + root-owned policy
+        +--> broker-owned RMG + root-owned policy
         |
         +--> fixed broker-owned canary template / argv / workdir
         |
@@ -83,7 +83,7 @@ This materially limits what a compromised Extras process can ask the root broker
 
 ### S-02 — Broker independently revalidates the plan
 
-`verifier.py` validates schemas, recomputes `plan_sha256`, spec and normalized Compose hashes, checks TTL, reruns broker-owned DozeyGuard, verifies its input/result hashes and recomputes firewall semantics.
+`verifier.py` validates schemas, recomputes `plan_sha256`, spec and normalized Compose hashes, checks TTL, reruns broker-owned RMG, verifies its input/result hashes and recomputes firewall semantics.
 
 The broker does not trust a `PASS` result supplied by Extras.
 
@@ -91,7 +91,7 @@ The broker does not trust a `PASS` result supplied by Extras.
 
 `canary.py` owns the image digest, project/service identity, Compose model, workdir, command argv, environment, health checks and cleanup behavior. The template uses a non-root user, read-only root filesystem, `no-new-privileges`, `cap_drop: ALL`, resource limits and localhost-only publication. Volumes, secrets, devices, privileged mode and host networking are absent.
 
-The final Compose bytes are written by the broker, hashed, scanned by DozeyGuard and hash-checked again immediately before `docker compose up`.
+The final Compose bytes are written by the broker, hashed, scanned by RMG and hash-checked again immediately before `docker compose up`.
 
 ### S-04 — Replay / race handling exists in the broker ledger
 
@@ -160,7 +160,7 @@ This does **not** mean compromised Extras can ask the current broker canary to m
 
 ### F-04 — MEDIUM — Broker config is an assumed trust root, not fully verified by runtime code
 
-The broker verifies the configured DozeyGuard binary and policy hashes / ownership expectations, and the systemd unit mounts `/etc/dockerpilot-secure-broker` read-only. `load_broker_config()` rejects a symlink and unknown fields, but does not itself verify config owner, mode or a pinned config hash.
+The broker verifies the configured RMG binary and policy hashes / ownership expectations, and the systemd unit mounts `/etc/dockerpilot-secure-broker` read-only. `load_broker_config()` rejects a symlink and unknown fields, but does not itself verify config owner, mode or a pinned config hash.
 
 On a correctly installed root-owned `/etc` this is a normal administrative trust assumption. It should nevertheless be explicit because modification of broker config can change expected peer UID, policy hash, allowed operations and canary parameters.
 
@@ -184,9 +184,9 @@ This does not change the approved image, mounts, runtime privileges or other has
 
 ### F-07 — HIGH — Validated broker artifact pathname can be swapped through a writable parent directory
 
-`assert_trusted_artifact()` rejects direct symlinks, checks the current final file's type / ownership / mode, and hashes its contents. After this check returns, broker request handling continues and the DozeyGuard runner later passes `config.executable` and `config.policy_path` as pathnames to `subprocess.Popen()` / the child process.
+`assert_trusted_artifact()` rejects direct symlinks, checks the current final file's type / ownership / mode, and hashes its contents. After this check returns, broker request handling continues and the RMG runner later passes `config.executable` and `config.policy_path` as pathnames to `subprocess.Popen()` / the child process.
 
-The trust check does not validate every parent directory in the path and does not hold an open verified file descriptor across the later use. Therefore a clean, root-owned, non-writable, hash-correct artifact can reside inside a directory writable by the compromised Extras UID; after validation, the attacker can atomically rename/replace the pathname before root execution or before DozeyGuard opens the policy path.
+The trust check does not validate every parent directory in the path and does not hold an open verified file descriptor across the later use. Therefore a clean, root-owned, non-writable, hash-correct artifact can reside inside a directory writable by the compromised Extras UID; after validation, the attacker can atomically rename/replace the pathname before root execution or before RMG opens the policy path.
 
 **Consequence:** for the executable path, winning this race can cause attacker-controlled bytes to be executed by the root broker despite the earlier trusted-artifact check. For the policy path, it can substitute policy after validation and undermine broker-owned policy enforcement. This directly violates INV-11 and is a privilege-boundary issue, not merely a test-coverage problem.
 

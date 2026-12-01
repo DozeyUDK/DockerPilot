@@ -55,7 +55,7 @@ Helpers: `tools/secure_deploy/broker_install_helpers.py` (copied into staging, n
 | **MANIFEST_SHA256** | `94c14d1925f75cbf51cd54023fedb1044121ea6716495161eea30719e1aad2ff` |
 | **INSTALL_SHA256** | `d74c3987462259bf482aab2f6d089f7c49e33ea0bb9cfde681668255eb064711` |
 | **ROLLBACK_SHA256** | `b95795ae811a08f55a72a631b1ae083d8a8d5ee50215cb7b99fb97f3ca7745d0` |
-| Dozeyguard | `8c53252d2a4bce0d948bc52fe4e3f23d909da2014eb6f3526229b1f03d800eab` |
+| RMG | `8c53252d2a4bce0d948bc52fe4e3f23d909da2014eb6f3526229b1f03d800eab` |
 | Policy | `612577752ba55739f7d70a3779fbc1fe1fb9e2a62bb43670089e24629d34c6ba` |
 
 Artifacts: **41** (includes `config.template.json`; **no** pre-baked `config.json`).

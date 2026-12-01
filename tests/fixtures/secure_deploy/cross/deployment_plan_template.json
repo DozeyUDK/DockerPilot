@@ -6,7 +6,7 @@
   "actor": "dozey",
   "spec_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   "normalized_compose_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-  "dozeyguard": {
+  "rmg": {
     "scanner_version": "0.1.0",
     "contract_version": 1,
     "policy_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",

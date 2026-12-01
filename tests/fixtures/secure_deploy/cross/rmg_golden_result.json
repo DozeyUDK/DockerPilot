@@ -1,7 +1,7 @@
 {
   "contract_version": 1,
   "scanner": {
-    "name": "dozeyguard",
+    "name": "rmg",
     "version": "0.1.0"
   },
   "input": {

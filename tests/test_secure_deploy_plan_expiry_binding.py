@@ -9,7 +9,7 @@ import pytest
 
 from dockerpilot.secure_deploy import compute_plan_sha256
 from dockerpilot.secure_deploy_broker.errors import VerificationError
-from dockerpilot.secure_deploy_broker.verifier import BrokerDozeyguardConfig, verify_plan_independent
+from dockerpilot.secure_deploy_broker.verifier import BrokerRMGConfig, verify_plan_independent
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "secure_deploy"
 
@@ -33,13 +33,13 @@ def _verify_until_hash_or_ttl(plan: dict) -> None:
     verify_plan_independent(
         plan,
         None,
-        dozeyguard_config=BrokerDozeyguardConfig(
-            executable="/not-used/dozeyguard",
+        rmg_config=BrokerRMGConfig(
+            executable="/not-used/rmg",
             policy_path="/not-used/policy.toml",
         ),
         now=datetime(2026, 7, 1, tzinfo=timezone.utc),
         require_approval=False,
-        run_dozeyguard=must_not_continue,
+        run_rmg=must_not_continue,
         normalize_spec_to_compose=must_not_continue,
         plan_firewall_actions=must_not_continue,
     )

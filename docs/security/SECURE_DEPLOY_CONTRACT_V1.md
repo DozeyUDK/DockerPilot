@@ -2,7 +2,7 @@
 
 **Status:** #11B offline contracts (no UI/API apply, no Docker/firewall)
 **DockerPilot branch:** `feature/secure-deploy-contract-v1`
-**Related:** Dozeyguard `components/dozeyguard/docs/JSON_CONTRACT_V1.md`
+**Related:** RMG `components/rmg/docs/JSON_CONTRACT_V1.md`
 
 ## Trust boundaries
 
@@ -10,13 +10,13 @@
 Operator / UI (later #11C)
   → unprivileged control plane validates Spec v1
   → normalize to Compose JSON (secret refs only)
-  → Dozeyguard JSON contract v1 (scanner)
+  → RMG JSON contract v1 (scanner)
   → immutable DeploymentPlan v1 + plan_sha256
   → approval bound to plan_sha256 + actor + nonce + expiry
   → root broker (#11D+) applies structural ops only
 ```
 
-Flask/UI must never hold raw `docker.sock`, sudo, or secret values. Dozeyguard remains a pure scanner.
+Flask/UI must never hold raw `docker.sock`, sudo, or secret values. RMG remains a pure scanner.
 
 ## Spec v1
 
@@ -41,7 +41,7 @@ Python API: `dockerpilot.secure_deploy.validate_secure_deployment_spec`.
 
 Schema: `schemas/deployment-plan-v1.schema.json`
 
-Immutable planning artifact after Spec + Dozeyguard. Contains firewall action stubs, secret **names**, compose project/service, Dozeyguard digests, approval block. **No secret values.**
+Immutable planning artifact after Spec + RMG. Contains firewall action stubs, secret **names**, compose project/service, RMG digests, approval block. **No secret values.**
 
 ### Canonicalization
 
@@ -87,7 +87,7 @@ Plan-level `expires_at` is bound indirectly because it participates in `plan_sha
 
 Storage / HTTP endpoints are **not** implemented in #11B.
 
-## Dozeyguard contract
+## RMG contract
 
 - `contract_version`: **1**
 - Exit codes unchanged: `0` pass/warn, `1` error, `2` fail
@@ -121,7 +121,7 @@ Any future auto-migration must default to untrusted, require re-validation, stri
 ## Breaking changes (conscious)
 
 - Plan-hash semantics now include plan-level `expires_at`; plans/approvals produced with the previous expiry-excluding hash must be regenerated and re-approved.
-- Dozeyguard `--output json` now emits contract v1 envelope (not a bare `{findings:…}` list wrapper only).
+- RMG `--output json` now emits contract v1 envelope (not a bare `{findings:…}` list wrapper only).
 - Finding field exposed as `path`; exception as `{status}` object.
 - New rule **DG026** (does not alter DG001–DG025 meanings).
 
@@ -129,5 +129,5 @@ Any future auto-migration must default to untrusted, require re-validation, stri
 
 - Secure Deploy page in DockerPilotExtras
 - draft / validate / plan endpoints
-- Dozeyguard subprocess: fixed argv, `shell=False`, timeout, fail-closed
+- RMG subprocess: fixed argv, `shell=False`, timeout, fail-closed
 - preview only — **no apply**

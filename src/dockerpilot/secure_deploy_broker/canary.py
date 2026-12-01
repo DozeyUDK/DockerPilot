@@ -33,7 +33,7 @@ from dockerpilot.secure_deploy.schemas import _validate as validate_schema
 from .approval import assert_approval_binds_plan, parse_ts, validate_approval_record
 from .approval_authority import validate_broker_approval_record
 from .errors import VerificationError
-from .verifier import BrokerDozeyguardConfig, verify_plan_independent
+from .verifier import BrokerRMGConfig, verify_plan_independent
 
 TEMPLATE_ID = "dockerpilot-secure-canary-v1"
 PROJECT = "dockerpilot-secure-canary"
@@ -972,8 +972,8 @@ class CanaryManager:
         approval_id: str,
         admission_bundle_sha256: str,
         template_id: str,
-        dozeyguard_config: BrokerDozeyguardConfig,
-        run_dozeyguard: Callable,
+        rmg_config: BrokerRMGConfig,
+        run_rmg: Callable,
         normalize_spec_to_compose: Callable,
         plan_firewall_actions: Callable,
     ) -> Dict[str, Any]:
@@ -1003,10 +1003,10 @@ class CanaryManager:
         verification = verify_plan_independent(
             plan,
             approval if approval.get("approval_version") != 2 else None,
-            dozeyguard_config=dozeyguard_config,
+            rmg_config=rmg_config,
             now=self.now(),
             require_approval=approval.get("approval_version") != 2,
-            run_dozeyguard=run_dozeyguard,
+            run_rmg=run_rmg,
             normalize_spec_to_compose=normalize_spec_to_compose,
             plan_firewall_actions=plan_firewall_actions,
         )
@@ -1197,8 +1197,8 @@ class CanaryManager:
         plan_id: str,
         plan_sha256: str,
         approval_id: str,
-        run_dozeyguard_bytes: Callable[[bytes, BrokerDozeyguardConfig], Dict[str, Any]],
-        dozeyguard_config: BrokerDozeyguardConfig,
+        run_rmg_bytes: Callable[[bytes, BrokerRMGConfig], Dict[str, Any]],
+        rmg_config: BrokerRMGConfig,
     ) -> Dict[str, Any]:
         record = self.ledger.find(plan_id=plan_id, plan_sha256=plan_sha256, approval_id=approval_id)
         if record.get("state") == REVOKED:
@@ -1279,11 +1279,11 @@ class CanaryManager:
             final_bytes = read_compose_bytes(self.policy.workdir)
             if sha256_hex(final_bytes.rstrip(b"\n")) != fresh_compose_sha:
                 raise VerificationError("canary_compose_drift", "compose hash changed before scan")
-            report = run_dozeyguard_bytes(final_bytes, dozeyguard_config)
+            report = run_rmg_bytes(final_bytes, rmg_config)
             summary = report.get("summary") or {}
             result = report.get("result") or {}
             if int(summary.get("blocking") or 0) > 0 or int(result.get("exit_code") or 0) == 2:
-                raise VerificationError("canary_dozeyguard", "Dozeyguard blocking findings")
+                raise VerificationError("canary_rmg", "RMG blocking findings")
             if self.pre_up_hook:
                 self.pre_up_hook()
             if compose_file_sha256(self.policy.workdir) != fresh_compose_sha:

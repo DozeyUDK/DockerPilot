@@ -81,10 +81,10 @@ def main(argv: list[str] | None = None) -> int:
         plan_firewall_actions,
     )
     from dockerpilot.secure_deploy_broker.server import BrokerRuntimeConfig, BrokerServer
-    from dockerpilot.secure_deploy_broker.verifier import resolve_broker_dozeyguard_config
+    from dockerpilot.secure_deploy_broker.verifier import resolve_broker_rmg_config
 
-    dg = resolve_broker_dozeyguard_config(
-        executable=cfg.dozeyguard_path,
+    rmg = resolve_broker_rmg_config(
+        executable=cfg.rmg_path,
         policy_path=cfg.policy_path,
         expected_binary_sha256=cfg.expected_binary_sha256,
         expected_policy_sha256=cfg.expected_policy_sha256,
@@ -93,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     runtime = BrokerRuntimeConfig(
         socket_path=args.socket or cfg.socket_path,
-        dozeyguard=dg,
+        rmg=rmg,
         expected_peer_uid=cfg.expected_peer_uid,
         request_timeout=cfg.request_timeout_seconds,
         expected_binary_sha256=cfg.expected_binary_sha256,
@@ -111,7 +111,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     server = BrokerServer(
         runtime,
-        run_dozeyguard=None,
+        run_rmg=None,
         normalize_spec_to_compose=normalize_spec_to_compose,
         plan_firewall_actions=plan_firewall_actions,
     )

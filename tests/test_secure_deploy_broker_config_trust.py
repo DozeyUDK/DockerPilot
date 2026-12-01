@@ -19,7 +19,7 @@ def _config(peer_uid: int) -> dict:
         "request_timeout_seconds": 15,
         "expected_peer_uid": peer_uid,
         "allowed_approver_uids": [os.getuid()],
-        "dozeyguard_path": "/usr/libexec/dockerpilot-secure-broker/bin/dozeyguard",
+        "rmg_path": "/usr/libexec/dockerpilot-secure-broker/bin/rmg",
         "policy_path": "/etc/dockerpilot-secure-broker/policy.toml",
         "expected_binary_sha256": "a" * 64,
         "expected_policy_sha256": "b" * 64,

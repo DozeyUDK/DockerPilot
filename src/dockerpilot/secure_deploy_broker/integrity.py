@@ -1,4 +1,4 @@
-"""Integrity checks for broker-owned Dozeyguard binary and policy."""
+"""Integrity checks for broker-owned RMG binary and policy."""
 
 from __future__ import annotations
 

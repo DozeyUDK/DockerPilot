@@ -12,7 +12,7 @@ Base: Secure Deploy Contract v1 (`PASS_CONTRACT_V1`, commit on `feature/secure-d
 | `POST` | `/api/secure-deploy/drafts` | Save Spec draft |
 | `GET` | `/api/secure-deploy/drafts/<draft_id>` | Read draft |
 | `POST` | `/api/secure-deploy/validate` | Schema-validate Spec + `spec_sha256` |
-| `POST` | `/api/secure-deploy/plan` | Normalize → Dozeyguard → firewall plan → immutable plan |
+| `POST` | `/api/secure-deploy/plan` | Normalize → RMG → firewall plan → immutable plan |
 | `GET` | `/api/secure-deploy/plans/<plan_id>` | Read stored plan |
 
 Not present: `/approve`, `/apply`, `/execute`, `/deploy`, command/argv endpoints.
@@ -68,12 +68,12 @@ Maps Spec v1 runtime/network/storage/health into Compose JSON.
 Secrets become `x-dockerpilot-secret-refs` (logical refs only).
 Rejects: shell-string command/entrypoint, `network_mode: host`, wildcard publish without policy, secret values.
 
-## Dozeyguard adapter
+## RMG adapter
 
 Trusted config only:
 
-- `DOZEYGUARD_BIN` — absolute executable
-- `DOZEYGUARD_POLICY_PATH` — absolute policy (default: packaged `secure_deploy/policy/preview.toml`)
+- `RMG_BIN` — absolute executable
+- `RMG_POLICY_PATH` — absolute policy (default: packaged `secure_deploy/policy/preview.toml`)
 
 Fixed argv, `shell=False`, stdin Compose JSON, capture_output, timeout, `close_fds=True`, minimal env, `cwd=/`.
 
@@ -130,22 +130,22 @@ No Deploy / Apply / Approve / Execute buttons.
 | `payload_too_large` | >2 MiB |
 | `unsupported_media_type` | Non-JSON |
 | `validation_failed` | Spec/plan/schema |
-| `dozeyguard_*` | Scanner failures |
+| `rmg_*` | Scanner failures |
 | `immutable_plan` | Plan rewrite attempted |
 | `path_traversal` / `symlink_rejected` / `invalid_id` | Store safety |
 
 ## Limits
 
 - Request body / stored object: 2 MiB
-- Dozeyguard stdout/stderr: 2 MiB
-- Dozeyguard timeout: 15s (configurable in adapter config)
+- RMG stdout/stderr: 2 MiB
+- RMG timeout: 15s (configurable in adapter config)
 - Plan TTL: 30 minutes
 
 ## Trust boundary
 
 | Trusted | Untrusted |
 |---------|-----------|
-| Dozeyguard binary path | Spec/Compose from client |
+| RMG binary path | Spec/Compose from client |
 | Policy path | Draft/plan IDs as paths |
 | Session + MFA + CSRF | Origin outside allowlist |
 | Packaged schemas | Secret values (rejected) |
@@ -158,14 +158,14 @@ DockerPilotExtras must **not** receive `docker.sock`, docker group, sudo, root, 
 - Body size / Content-Type / unknown fields
 - Store traversal / symlink / immutable plan
 - Normalizer (wildcard, shell argv, allowlist CIDR)
-- Dozeyguard exit 0/1/2, timeout, oversized output, sentinel, hash mismatch
+- RMG exit 0/1/2, timeout, oversized output, sentinel, hash mismatch
 - Frontend source guards (preview-only, no apply routes)
 - Regression: legacy preflight/status with `WEB_AUTH_ENABLED=false`
 
 ## Preview-only constraints
 
 - No approve / apply / broker / Docker SDK in `secure_deploy/`
-- Subprocess only inside Dozeyguard adapter
+- Subprocess only inside RMG adapter
 - Firewall planner returns data only
 - Production services untouched
 

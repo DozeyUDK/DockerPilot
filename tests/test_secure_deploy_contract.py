@@ -171,7 +171,7 @@ def test_fixed_golden_hashes():
     spec = _load(FIXTURES / "pass" / "minimal_production_localhost.json")
     compose = _load(FIXTURES / "cross" / "normalized_compose.json")
     plan = _load(FIXTURES / "cross" / "deployment_plan_template.json")
-    dg = _load(FIXTURES / "cross" / "dozeyguard_golden_result.json")
+    rmg = _load(FIXTURES / "cross" / "rmg_golden_result.json")
 
     assert sha256_canonical(spec) == golden["spec_sha256"]
     assert sha256_canonical(compose) == golden["normalized_compose_sha256"]
@@ -180,8 +180,8 @@ def test_fixed_golden_hashes():
     plan["normalized_compose_sha256"] = golden["normalized_compose_sha256"]
     assert compute_plan_sha256(plan) == golden["deployment_plan_sha256"]
 
-    # Dozeyguard golden: hash payload excludes result.result_sha256 (absent here).
-    assert sha256_canonical(dg) == golden["dozeyguard_result_sha256"]
+    # RMG golden: hash payload excludes result.result_sha256 (absent here).
+    assert sha256_canonical(rmg) == golden["rmg_result_sha256"]
 
     # Mutation must break goldens.
     mutated = json.loads(json.dumps(spec))

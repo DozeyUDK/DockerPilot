@@ -23,7 +23,7 @@ from .protocol import (
     send_message,
     validate_request,
 )
-from .verifier import BrokerDozeyguardConfig, resolve_broker_dozeyguard_config, verify_plan_independent
+from .verifier import BrokerRMGConfig, resolve_broker_rmg_config, verify_plan_independent
 
 CANARY_REQUIRED_OPERATIONS = frozenset({"admit_canary_execution", "deploy_canary", "remove_canary"})
 CANARY_REVOCATION_OPERATION = "revoke_canary_admission"
@@ -32,7 +32,7 @@ CANARY_REVOCATION_OPERATION = "revoke_canary_admission"
 @dataclass
 class BrokerRuntimeConfig:
     socket_path: Optional[str]
-    dozeyguard: BrokerDozeyguardConfig
+    rmg: BrokerRMGConfig
     expected_peer_uid: Optional[int] = None
     request_timeout: float = 15.0
     expected_binary_sha256: Optional[str] = None
@@ -57,13 +57,13 @@ class BrokerServer:
         self,
         config: BrokerRuntimeConfig,
         *,
-        run_dozeyguard: Callable,
+        run_rmg: Callable,
         normalize_spec_to_compose: Callable,
         plan_firewall_actions: Callable,
         canary_manager: Optional[CanaryManager] = None,
     ):
         self.config = config
-        self._run_dozeyguard = run_dozeyguard
+        self._run_rmg = run_rmg
         self._normalize = normalize_spec_to_compose
         self._firewall = plan_firewall_actions
         self._canary_manager = canary_manager
@@ -210,7 +210,7 @@ class BrokerServer:
     def _assert_artifacts(self) -> None:
         if self.config.expected_binary_sha256:
             assert_trusted_artifact(
-                Path(self.config.dozeyguard.executable),
+                Path(self.config.rmg.executable),
                 expected_sha256=self.config.expected_binary_sha256,
                 expected_uid=self.config.expected_artifact_uid,
                 expected_gid=self.config.expected_artifact_gid,
@@ -219,7 +219,7 @@ class BrokerServer:
             )
         if self.config.expected_policy_sha256:
             assert_trusted_artifact(
-                Path(self.config.dozeyguard.policy_path),
+                Path(self.config.rmg.policy_path),
                 expected_sha256=self.config.expected_policy_sha256,
                 expected_uid=self.config.expected_artifact_uid,
                 expected_gid=self.config.expected_artifact_gid,
@@ -277,9 +277,9 @@ class BrokerServer:
             verification = verify_plan_independent(
                 plan,
                 None,
-                dozeyguard_config=self.config.dozeyguard,
+                rmg_config=self.config.rmg,
                 require_approval=False,
-                run_dozeyguard=self._adapt_dozeyguard,
+                run_rmg=self._adapt_rmg,
                 normalize_spec_to_compose=self._normalize,
                 plan_firewall_actions=self._firewall,
             )
@@ -349,8 +349,8 @@ class BrokerServer:
                 approval_id=str(req.get("approval_id")),
                 admission_bundle_sha256=str(req.get("admission_bundle_sha256")),
                 template_id=str(req.get("template_id")),
-                dozeyguard_config=self.config.dozeyguard,
-                run_dozeyguard=self._adapt_dozeyguard,
+                rmg_config=self.config.rmg,
+                run_rmg=self._adapt_rmg,
                 normalize_spec_to_compose=self._normalize,
                 plan_firewall_actions=self._firewall,
             )
@@ -387,8 +387,8 @@ class BrokerServer:
                 plan_id=str(req.get("plan_id")),
                 plan_sha256=str(req.get("plan_sha256")),
                 approval_id=str(req.get("approval_id")),
-                run_dozeyguard_bytes=self._adapt_dozeyguard_bytes,
-                dozeyguard_config=self.config.dozeyguard,
+                run_rmg_bytes=self._adapt_rmg_bytes,
+                rmg_config=self.config.rmg,
             )
             return {
                 "protocol_version": PROTOCOL_VERSION,
@@ -409,15 +409,15 @@ class BrokerServer:
             }
         raise ProtocolError("broker_operation_not_supported", f"operation {op} not supported")
 
-    def _adapt_dozeyguard(self, compose: Dict[str, Any], config: BrokerDozeyguardConfig):
-        from dockerpilot.secure_deploy_broker.dg_runner import run_broker_dozeyguard
+    def _adapt_rmg(self, compose: Dict[str, Any], config: BrokerRMGConfig):
+        from dockerpilot.secure_deploy_broker.rmg_runner import run_broker_rmg
 
-        return run_broker_dozeyguard(compose, config)
+        return run_broker_rmg(compose, config)
 
-    def _adapt_dozeyguard_bytes(self, compose_bytes: bytes, config: BrokerDozeyguardConfig):
-        from dockerpilot.secure_deploy_broker.dg_runner import run_broker_dozeyguard_bytes
+    def _adapt_rmg_bytes(self, compose_bytes: bytes, config: BrokerRMGConfig):
+        from dockerpilot.secure_deploy_broker.rmg_runner import run_broker_rmg_bytes
 
-        return run_broker_dozeyguard_bytes(compose_bytes, config)
+        return run_broker_rmg_bytes(compose_bytes, config)
 
     def _canary_admission_bundle_sha(
         self,
@@ -468,12 +468,12 @@ def build_canary_config(
     """Test/helper config. Production units must set expected_peer_uid via BrokerConfig."""
     import os
 
-    dg = resolve_broker_dozeyguard_config(executable=executable, policy_path=policy_path)
+    rmg = resolve_broker_rmg_config(executable=executable, policy_path=policy_path)
     # Explicit UID required at runtime; for local tests default to the current test user.
     peer_uid = os.getuid() if expected_peer_uid is None else int(expected_peer_uid)
     return BrokerRuntimeConfig(
         socket_path=socket_path,
-        dozeyguard=dg,
+        rmg=rmg,
         expected_peer_uid=peer_uid,
         expected_binary_sha256=expected_binary_sha256,
         expected_policy_sha256=expected_policy_sha256,

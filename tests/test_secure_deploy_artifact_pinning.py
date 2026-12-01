@@ -8,13 +8,13 @@ from pathlib import Path
 
 import pytest
 
-from dockerpilot.secure_deploy_broker import dg_runner
+from dockerpilot.secure_deploy_broker import rmg_runner
 from dockerpilot.secure_deploy_broker.errors import BrokerError
 from dockerpilot.secure_deploy_broker.integrity import open_trusted_artifact
-from dockerpilot.secure_deploy_broker.verifier import resolve_broker_dozeyguard_config
+from dockerpilot.secure_deploy_broker.verifier import resolve_broker_rmg_config
 
 ROOT = Path(__file__).resolve().parents[1]
-FAKE_DG = ROOT / "tests" / "fixtures" / "secure_deploy_preview" / "fake_dozeyguard.py"
+FAKE_RMG = ROOT / "tests" / "fixtures" / "secure_deploy_preview" / "fake_rmg.py"
 
 pytestmark = pytest.mark.skipif(
     os.name != "posix" or not Path("/proc/self/fd").is_dir(),
@@ -27,8 +27,8 @@ def _sha256(data: bytes) -> str:
 
 
 def _trusted_fixture(tmp_path: Path) -> tuple[Path, Path]:
-    executable = tmp_path / "dozeyguard"
-    shutil.copyfile(FAKE_DG, executable)
+    executable = tmp_path / "rmg"
+    shutil.copyfile(FAKE_RMG, executable)
     executable.chmod(0o755)
     policy = tmp_path / "policy.toml"
     policy.write_text("[policy]\nname = 'trusted'\n", encoding="utf-8")
@@ -56,7 +56,7 @@ def test_open_trusted_artifact_keeps_verified_inode_after_atomic_replace(tmp_pat
 
 
 def test_open_trusted_artifact_rejects_fifo_without_blocking(tmp_path):
-    fifo = tmp_path / "dozeyguard-fifo"
+    fifo = tmp_path / "rmg-fifo"
     os.mkfifo(fifo, 0o600)
 
     def alarm_handler(_signum, _frame):
@@ -75,7 +75,7 @@ def test_open_trusted_artifact_rejects_fifo_without_blocking(tmp_path):
 
 def test_runner_rejects_replacement_that_happens_before_verified_open(tmp_path):
     executable, policy = _trusted_fixture(tmp_path)
-    config = resolve_broker_dozeyguard_config(
+    config = resolve_broker_rmg_config(
         executable=str(executable),
         policy_path=str(policy),
     )
@@ -84,14 +84,14 @@ def test_runner_rejects_replacement_that_happens_before_verified_open(tmp_path):
     executable.chmod(0o755)
 
     with pytest.raises(BrokerError) as exc_info:
-        dg_runner.run_broker_dozeyguard_bytes(b'{"services":{}}', config)
+        rmg_runner.run_broker_rmg_bytes(b'{"services":{}}', config)
     assert exc_info.value.code == "artifact_hash"
 
 
 def test_runner_reapplies_owner_constraint_on_pinned_open(tmp_path):
     executable, policy = _trusted_fixture(tmp_path)
     impossible_uid = os.getuid() + 1
-    config = resolve_broker_dozeyguard_config(
+    config = resolve_broker_rmg_config(
         executable=str(executable),
         policy_path=str(policy),
         expected_artifact_uid=impossible_uid,
@@ -102,7 +102,7 @@ def test_runner_reapplies_owner_constraint_on_pinned_open(tmp_path):
     # inherited by the child, not rely on an earlier pathname check.
     assert config.expected_artifact_uid == impossible_uid
     with pytest.raises(BrokerError) as exc_info:
-        dg_runner.run_broker_dozeyguard_bytes(b'{"services":{}}', config)
+        rmg_runner.run_broker_rmg_bytes(b'{"services":{}}', config)
     assert exc_info.value.code == "artifact_owner"
 
 
@@ -110,21 +110,21 @@ def test_runner_pins_binary_and_policy_across_atomic_replacement_before_popen(mo
     executable, policy = _trusted_fixture(tmp_path)
     trusted_executable = executable.read_bytes()
     trusted_policy = policy.read_bytes()
-    config = resolve_broker_dozeyguard_config(
+    config = resolve_broker_rmg_config(
         executable=str(executable),
         policy_path=str(policy),
         expected_artifact_uid=os.getuid(),
         expected_artifact_gid=os.getgid(),
     )
 
-    evil_executable = tmp_path / "evil-dozeyguard"
+    evil_executable = tmp_path / "evil-rmg"
     evil_executable.write_text("#!/bin/sh\nexit 97\n", encoding="utf-8")
     evil_executable.chmod(0o755)
     evil_policy = tmp_path / "evil-policy.toml"
     evil_policy.write_text("[policy]\nname = 'attacker'\n", encoding="utf-8")
     evil_policy.chmod(0o644)
 
-    real_popen = dg_runner.subprocess.Popen
+    real_popen = rmg_runner.subprocess.Popen
     captured: dict[str, object] = {}
 
     def racing_popen(argv, *args, **kwargs):
@@ -148,9 +148,9 @@ def test_runner_pins_binary_and_policy_across_atomic_replacement_before_popen(mo
         assert Path(argv[policy_index]).read_bytes() == trusted_policy
         return real_popen(argv, *args, **kwargs)
 
-    monkeypatch.setattr(dg_runner.subprocess, "Popen", racing_popen)
+    monkeypatch.setattr(rmg_runner.subprocess, "Popen", racing_popen)
 
-    report = dg_runner.run_broker_dozeyguard_bytes(b'{"services":{}}', config)
+    report = rmg_runner.run_broker_rmg_bytes(b'{"services":{}}', config)
 
     assert report["result"]["status"] == "pass"
     assert report["result"]["exit_code"] == 0

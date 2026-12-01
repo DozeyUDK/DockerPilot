@@ -134,10 +134,10 @@ def main(argv: list[str] | None = None) -> int:
     negatives["compose_model"] = _call("verify_plan", plan=p)
 
     p = copy.deepcopy(base)
-    p["dozeyguard"] = dict(base["dozeyguard"])
-    p["dozeyguard"]["result_sha256"] = "f" * 64
+    p["rmg"] = dict(base["rmg"])
+    p["rmg"]["result_sha256"] = "f" * 64
     p["plan_sha256"] = recompute_plan_sha256(p)
-    negatives["dozeyguard_result"] = _call("verify_plan", plan=p)
+    negatives["rmg_result"] = _call("verify_plan", plan=p)
 
     p = copy.deepcopy(base)
     p["firewall"] = dict(base.get("firewall") or {})

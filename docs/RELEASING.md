@@ -1,7 +1,7 @@
 # DockerPilot release process
 
 DockerPilot uses one monorepo release train for the CLI, DockerPilotExtras frontend
-and the broker-shipped DozeyGuard binary.
+and the broker-shipped RMG binary.
 
 ## Version policy
 
@@ -11,8 +11,8 @@ The release version must match in:
 - `src/dockerpilot/__init__.py`
 - `DockerPilotExtras/frontend/package.json`
 - `DockerPilotExtras/frontend/package-lock.json`
-- `components/dozeyguard/Cargo.toml`
-- `components/dozeyguard/Cargo.lock`
+- `components/rmg/Cargo.toml`
+- `components/rmg/Cargo.lock`
 - active broker client defaults and the README release footer
 
 `tests/test_project_metadata.py` is the CI guard for this contract. Frozen
@@ -35,7 +35,7 @@ Before tagging a release candidate:
 
 1. Merge the version/docs preparation PR into `main`.
 2. Require the complete GitHub CI matrix to pass, including Python, Windows
-   smoke, Extras backend/frontend and DozeyGuard Rust checks.
+   smoke, Extras backend/frontend and RMG Rust checks.
 3. Require Demo smoke to pass.
 4. Confirm `tests/test_project_metadata.py` is green so release metadata is
    synchronized.
@@ -48,20 +48,30 @@ Before tagging a release candidate:
 
 Do not tag a branch commit that has not been merged and reviewed.
 
-## DozeyGuard
+## RMG
 
-DozeyGuard follows the DockerPilot monorepo release version because the installed
+RMG follows the DockerPilot monorepo release version because the installed
 root-broker bundle ships that binary as part of the same Secure Deploy release.
 Its JSON `contract_version` remains independently versioned; changing the
 application release version does not by itself change the JSON contract.
 
+### RMG naming cutover
+
+Deploy the renamed scanner binary, broker, Extras backend, frontend and
+configuration together. The canonical plan/report field names and scanner
+identity now use `rmg`; existing plans, approval records and hashes using the
+previous naming are not compatible with this cutover and must not be reused.
+Regenerate plans and obtain new approvals. Update installed binary/policy paths
+and environment variables to `RMG_*` / `BROKER_RMG_*` before restarting services.
+The policy rule identifiers (DG001–DG026) and their semantics are unchanged.
+
 Rust release checks remain:
 
 ```bash
-cargo fmt --check --manifest-path components/dozeyguard/Cargo.toml
-cargo clippy --manifest-path components/dozeyguard/Cargo.toml --all-targets -- -D warnings
-cargo test --manifest-path components/dozeyguard/Cargo.toml
-cargo build --release --manifest-path components/dozeyguard/Cargo.toml
+cargo fmt --check --manifest-path components/rmg/Cargo.toml
+cargo clippy --manifest-path components/rmg/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path components/rmg/Cargo.toml
+cargo build --release --manifest-path components/rmg/Cargo.toml
 ```
 
 ## Security documentation

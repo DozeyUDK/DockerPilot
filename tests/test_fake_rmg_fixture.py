@@ -5,14 +5,14 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-FAKE_DG = ROOT / "tests" / "fixtures" / "secure_deploy_preview" / "fake_dozeyguard.py"
+FAKE_RMG = ROOT / "tests" / "fixtures" / "secure_deploy_preview" / "fake_rmg.py"
 CONTROLLED_PATH = "/usr/local/bin:/usr/bin:/bin"
 
 
-def test_fake_dozeyguard_runs_in_restricted_adapter_environment():
+def test_fake_rmg_runs_in_restricted_adapter_environment():
     payload = b'{"services":{}}'
     completed = subprocess.run(
-        [str(FAKE_DG), "scan", "--input", "-"],
+        [str(FAKE_RMG), "scan", "--input", "-"],
         input=payload,
         capture_output=True,
         timeout=5,
@@ -24,6 +24,6 @@ def test_fake_dozeyguard_runs_in_restricted_adapter_environment():
 
     assert completed.returncode == 0, completed.stderr.decode("utf-8", errors="replace")
     report = json.loads(completed.stdout.decode("utf-8"))
-    assert report["scanner"]["name"] == "dozeyguard"
+    assert report["scanner"]["name"] == "rmg"
     assert report["result"]["exit_code"] == 0
     assert len(report["result"]["result_sha256"]) == 64

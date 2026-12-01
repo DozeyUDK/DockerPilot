@@ -44,7 +44,7 @@ class ValidationFailedError(SecureDeployError):
 
 
 class ScannerError(SecureDeployError):
-    def __init__(self, message: str, code: str = "dozeyguard_error"):
+    def __init__(self, message: str, code: str = "rmg_error"):
         super().__init__(code, message, http_status=502)
 
 

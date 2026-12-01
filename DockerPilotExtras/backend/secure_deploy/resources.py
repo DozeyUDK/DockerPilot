@@ -322,7 +322,7 @@ def create_secure_deploy_resources(
                     "status": verification.get("status"),
                     "broker_verification_sha256": verification.get("broker_verification_sha256"),
                     "plan_sha256": verification.get("plan_sha256"),
-                    "dozeyguard_exit_code": verification.get("dozeyguard_exit_code"),
+                    "rmg_exit_code": verification.get("rmg_exit_code"),
                     "blocking_findings": verification.get("blocking_findings"),
                     "dry_run": True,
                     "canary_admission_bundle_sha256": verification.get("canary_admission_bundle_sha256"),

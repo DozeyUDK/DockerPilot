@@ -15,7 +15,7 @@ pytest.importorskip("flask")
 pytest.importorskip("flask_restful")
 
 ROOT = Path(__file__).resolve().parents[1]
-FAKE_DG = ROOT / "tests" / "fixtures" / "secure_deploy_preview" / "fake_dozeyguard.py"
+FAKE_RMG = ROOT / "tests" / "fixtures" / "secure_deploy_preview" / "fake_rmg.py"
 POLICY = ROOT / "DockerPilotExtras" / "backend" / "secure_deploy" / "policy" / "preview.toml"
 PASS_SPEC = ROOT / "tests" / "fixtures" / "secure_deploy" / "pass" / "minimal_production_localhost.json"
 
@@ -32,8 +32,8 @@ def _load_app(monkeypatch, tmp_path, *, auth=True, totp=True):
     monkeypatch.setenv("WEB_AUTH_PASSWORD", "test-pass")
     monkeypatch.setenv("WEB_AUTH_TOTP_SECRET", "JBSWY3DPEHPK3PXP" if totp else "")
     monkeypatch.setenv("SECURE_DEPLOY_STORE_ROOT", str(tmp_path / "sdstore"))
-    monkeypatch.setenv("DOZEYGUARD_BIN", str(FAKE_DG))
-    monkeypatch.setenv("DOZEYGUARD_POLICY_PATH", str(POLICY))
+    monkeypatch.setenv("RMG_BIN", str(FAKE_RMG))
+    monkeypatch.setenv("RMG_POLICY_PATH", str(POLICY))
     monkeypatch.setenv("SECRET_KEY", "test-secret-key")
 
     for name in list(sys.modules):
@@ -73,11 +73,11 @@ def test_secure_deploy_import_has_no_docker():
     import backend.secure_deploy.firewall_planner as f
     import backend.secure_deploy.store as s
     import backend.secure_deploy.service as svc
-    import backend.secure_deploy.dozeyguard_adapter as dg
+    import backend.secure_deploy.rmg_adapter as rmg
 
     combined = "".join(
         Path(mod.__file__).read_text(encoding="utf-8")
-        for mod in (n, f, s, svc, dg)
+        for mod in (n, f, s, svc, rmg)
     )
     assert "import docker\n" not in combined
     assert "import docker " not in combined
@@ -87,8 +87,8 @@ def test_secure_deploy_import_has_no_docker():
     assert "subprocess" not in Path(n.__file__).read_text(encoding="utf-8")
     assert "subprocess" not in Path(f.__file__).read_text(encoding="utf-8")
     assert "subprocess" not in Path(s.__file__).read_text(encoding="utf-8")
-    assert "subprocess" in Path(dg.__file__).read_text(encoding="utf-8")
-    assert "shell=False" in Path(dg.__file__).read_text(encoding="utf-8")
+    assert "subprocess" in Path(rmg.__file__).read_text(encoding="utf-8")
+    assert "shell=False" in Path(rmg.__file__).read_text(encoding="utf-8")
 
 
 def test_auth_disabled_blocks_secure_api(monkeypatch, tmp_path):
@@ -279,40 +279,40 @@ def test_store_rejects_symlink(tmp_path):
         store.get_plan("plan_symlinktest01")
 
 
-def test_dozeyguard_exit2_not_ready(tmp_path):
+def test_rmg_exit2_not_ready(tmp_path):
     sys.path.insert(0, str(ROOT / "DockerPilotExtras"))
     sys.path.insert(0, str(ROOT / "src"))
-    from backend.secure_deploy.dozeyguard_adapter import DozeyguardConfig
+    from backend.secure_deploy.rmg_adapter import RMGConfig
     from backend.secure_deploy.service import SecureDeployService
     from backend.secure_deploy.store import FileSecureDeployStore
-    import backend.secure_deploy.dozeyguard_adapter as adapter
+    import backend.secure_deploy.rmg_adapter as adapter
     from backend.secure_deploy import service as service_mod
 
     spec = json.loads(PASS_SPEC.read_text(encoding="utf-8"))
     svc = SecureDeployService(
         FileSecureDeployStore(tmp_path / "s"),
-        dozeyguard_config=DozeyguardConfig(executable=str(FAKE_DG), policy_path=str(POLICY)),
+        rmg_config=RMGConfig(executable=str(FAKE_RMG), policy_path=str(POLICY)),
     )
-    original = adapter.run_dozeyguard_scan
+    original = adapter.run_rmg_scan
 
     def wrapped(compose, config):
         compose = dict(compose)
         compose["FORCE_FAIL"] = True
         return original(compose, config)
 
-    service_mod.run_dozeyguard_scan = wrapped
+    service_mod.run_rmg_scan = wrapped
     try:
         env = svc.generate_plan(spec, "admin", request_id="req1")
         assert env["status"] == "invalid"
-        assert env["plan"]["dozeyguard"]["exit_code"] == 2
+        assert env["plan"]["rmg"]["exit_code"] == 2
     finally:
-        service_mod.run_dozeyguard_scan = original
+        service_mod.run_rmg_scan = original
 
 
-def test_dozeyguard_exit1_fail_closed(tmp_path):
+def test_rmg_exit1_fail_closed(tmp_path):
     sys.path.insert(0, str(ROOT / "DockerPilotExtras"))
     sys.path.insert(0, str(ROOT / "src"))
-    from backend.secure_deploy.dozeyguard_adapter import DozeyguardConfig, run_dozeyguard_scan
+    from backend.secure_deploy.rmg_adapter import RMGConfig, run_rmg_scan
     from backend.secure_deploy.errors import ScannerError
     from backend.secure_deploy.normalizer import normalize_spec_to_compose
 
@@ -320,19 +320,19 @@ def test_dozeyguard_exit1_fail_closed(tmp_path):
     compose = normalize_spec_to_compose(spec)
     compose["FORCE_ERROR"] = True
     with pytest.raises(ScannerError):
-        run_dozeyguard_scan(
+        run_rmg_scan(
             compose,
-            DozeyguardConfig(executable=str(FAKE_DG), policy_path=str(POLICY)),
+            RMGConfig(executable=str(FAKE_RMG), policy_path=str(POLICY)),
         )
 
 
-def test_dozeyguard_invalid_json_and_hash(tmp_path):
+def test_rmg_invalid_json_and_hash(tmp_path):
     sys.path.insert(0, str(ROOT / "DockerPilotExtras"))
     sys.path.insert(0, str(ROOT / "src"))
-    from backend.secure_deploy.dozeyguard_adapter import DozeyguardConfig, run_dozeyguard_scan
+    from backend.secure_deploy.rmg_adapter import RMGConfig, run_rmg_scan
     from backend.secure_deploy.errors import ScannerError
 
-    bad = tmp_path / "bad_dg"
+    bad = tmp_path / "bad_rmg"
     bad.write_text(
         textwrap.dedent(
             """\
@@ -346,12 +346,12 @@ def test_dozeyguard_invalid_json_and_hash(tmp_path):
     )
     bad.chmod(0o755)
     with pytest.raises(ScannerError):
-        run_dozeyguard_scan(
+        run_rmg_scan(
             {"services": {}},
-            DozeyguardConfig(executable=str(bad), policy_path=str(POLICY)),
+            RMGConfig(executable=str(bad), policy_path=str(POLICY)),
         )
 
-    wrong_hash = tmp_path / "wrong_hash_dg"
+    wrong_hash = tmp_path / "wrong_hash_rmg"
     wrong_hash.write_text(
         textwrap.dedent(
             """\
@@ -359,7 +359,7 @@ def test_dozeyguard_invalid_json_and_hash(tmp_path):
             import json, sys
             report = {
               "contract_version": 1,
-              "scanner": {"name": "dozeyguard", "version": "x"},
+              "scanner": {"name": "rmg", "version": "x"},
               "input": {"format": "compose-json", "sha256": "0"*64, "bytes": 1},
               "policy": {"sha256": "0"*64, "exceptions_applied": []},
               "summary": {"services": 0, "findings": 0, "blocking": 0, "warnings": 0, "info": 0},
@@ -373,20 +373,20 @@ def test_dozeyguard_invalid_json_and_hash(tmp_path):
     )
     wrong_hash.chmod(0o755)
     with pytest.raises(ScannerError) as exc:
-        run_dozeyguard_scan(
+        run_rmg_scan(
             {"services": {}},
-            DozeyguardConfig(executable=str(wrong_hash), policy_path=str(POLICY)),
+            RMGConfig(executable=str(wrong_hash), policy_path=str(POLICY)),
         )
-    assert exc.value.code in {"dozeyguard_hash_mismatch", "dozeyguard_contract"}
+    assert exc.value.code in {"rmg_hash_mismatch", "rmg_contract"}
 
 
-def test_dozeyguard_timeout(tmp_path):
+def test_rmg_timeout(tmp_path):
     sys.path.insert(0, str(ROOT / "DockerPilotExtras"))
     sys.path.insert(0, str(ROOT / "src"))
-    from backend.secure_deploy.dozeyguard_adapter import DozeyguardConfig, run_dozeyguard_scan
+    from backend.secure_deploy.rmg_adapter import RMGConfig, run_rmg_scan
     from backend.secure_deploy.errors import ScannerError
 
-    sleeper = tmp_path / "sleep_dg"
+    sleeper = tmp_path / "sleep_rmg"
     sleeper.write_text(
         textwrap.dedent(
             """\
@@ -399,24 +399,24 @@ def test_dozeyguard_timeout(tmp_path):
     )
     sleeper.chmod(0o755)
     with pytest.raises(ScannerError) as exc:
-        run_dozeyguard_scan(
+        run_rmg_scan(
             {"services": {}},
-            DozeyguardConfig(
+            RMGConfig(
                 executable=str(sleeper),
                 policy_path=str(POLICY),
                 timeout_seconds=1,
             ),
         )
-    assert exc.value.code == "dozeyguard_timeout"
+    assert exc.value.code == "rmg_timeout"
 
 
-def test_dozeyguard_oversized_stdout(tmp_path):
+def test_rmg_oversized_stdout(tmp_path):
     sys.path.insert(0, str(ROOT / "DockerPilotExtras"))
     sys.path.insert(0, str(ROOT / "src"))
-    from backend.secure_deploy.dozeyguard_adapter import DozeyguardConfig, run_dozeyguard_scan
+    from backend.secure_deploy.rmg_adapter import RMGConfig, run_rmg_scan
     from backend.secure_deploy.errors import ScannerError
 
-    fat = tmp_path / "fat_dg"
+    fat = tmp_path / "fat_rmg"
     fat.write_text(
         textwrap.dedent(
             """\
@@ -428,24 +428,24 @@ def test_dozeyguard_oversized_stdout(tmp_path):
     )
     fat.chmod(0o755)
     with pytest.raises(ScannerError) as exc:
-        run_dozeyguard_scan(
+        run_rmg_scan(
             {"services": {}},
-            DozeyguardConfig(
+            RMGConfig(
                 executable=str(fat),
                 policy_path=str(POLICY),
                 max_output_bytes=100,
             ),
         )
-    assert exc.value.code == "dozeyguard_output_limit"
+    assert exc.value.code == "rmg_output_limit"
 
 
-def test_dozeyguard_stderr_sentinel(tmp_path):
+def test_rmg_stderr_sentinel(tmp_path):
     sys.path.insert(0, str(ROOT / "DockerPilotExtras"))
     sys.path.insert(0, str(ROOT / "src"))
-    from backend.secure_deploy.dozeyguard_adapter import DozeyguardConfig, run_dozeyguard_scan
+    from backend.secure_deploy.rmg_adapter import RMGConfig, run_rmg_scan
     from backend.secure_deploy.errors import ScannerError
 
-    leak = tmp_path / "leak_dg"
+    leak = tmp_path / "leak_rmg"
     leak.write_text(
         textwrap.dedent(
             """\
@@ -459,11 +459,11 @@ def test_dozeyguard_stderr_sentinel(tmp_path):
     )
     leak.chmod(0o755)
     with pytest.raises(ScannerError) as exc:
-        run_dozeyguard_scan(
+        run_rmg_scan(
             {"services": {}},
-            DozeyguardConfig(executable=str(leak), policy_path=str(POLICY)),
+            RMGConfig(executable=str(leak), policy_path=str(POLICY)),
         )
-    assert exc.value.code == "dozeyguard_secret_leak"
+    assert exc.value.code == "rmg_secret_leak"
 
 
 def test_frontend_source_has_preview_only_guards():
