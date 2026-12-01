@@ -171,16 +171,16 @@ def test_cancel_wins_before_atomic_finalization_boundary():
     assert result["finalizing"] is False
 
 
-def test_target_replacement_happens_only_after_finalization_boundary():
+def test_target_mount_transfer_happens_only_after_finalization_boundary():
     source = (
         EXTRAS_DIR / "backend" / "resources" / "migration.py"
     ).read_text(encoding="utf-8")
-    preparation = source.index("# Step 4: Check if container exists on target")
+    preparation = source.index("# Step 4: Recheck before any irreversible target-side changes.")
     gate = source.index("operation_context.begin_finalization()", preparation)
-    target_stop = source.index('f"stop {container_name}"', preparation)
+    collision_check = source.index("self._migration_target_conflict(", preparation)
     mount_copy = source.index("self._migrate_mount_data_between_servers(", preparation)
 
-    assert gate < target_stop
+    assert collision_check < gate
     assert gate < mount_copy
 
 
