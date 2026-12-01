@@ -669,18 +669,6 @@ def create_migration_resource(
                         
                         app.logger.info(f"Tagged image on remote source with tag: {export_image_tag}")
                         
-                        # Save image to tar on remote
-                        remote_tar_path = f"/tmp/{safe_container_name}_migrated_{datetime.now().strftime('%Y%m%d%H%M%S')}.tar"
-                        execute_docker_command_via_ssh(
-                            source_server,
-                            f"save -o {remote_tar_path} {export_image_tag}"
-                        )
-                        
-                        # Download tar file via SFTP over the same strictly verified SSH path.
-                        ssh = self._open_ssh_client_for_transfer(source_server)
-
-                        # Use SFTP to download
-                        sftp = ssh.open_sftp()
                         last_download_logged_percent = -1
                         
                         # Add callback to check for cancellation during download
@@ -701,15 +689,10 @@ def create_migration_resource(
                                     )
                                     last_download_logged_percent = current_bucket
                         
-                        # Check cancel before starting download
-                        check_cancel()
-                        
-                        sftp.get(remote_tar_path, image_export_path.name, callback=download_progress)
-                        sftp.close()
-                        ssh.close()
-                        
-                        # Clean up remote tar
-                        execute_command_via_ssh(source_server, f"rm -f {shlex.quote(remote_tar_path)}", check_exit_status=False)
+                        self._export_remote_image(
+                            source_server, export_image_tag, image_export_path.name,
+                            download_progress, check_cancel,
+                        )
                     except Exception as e:
                         error_msg = f'Failed to export image from remote: {_redact_sensitive_text(e)}'
                         app.logger.error("Migration error during remote image export: %s", _safe_error_message(e))
@@ -2128,6 +2111,28 @@ def create_migration_resource(
         def _open_ssh_client_for_transfer(self, server_config):
             """Open a strictly verified SSH client for SFTP transfers."""
             return open_ssh_client_for_transfer(server_config)
+
+        def _export_remote_image(self, server_config, image_tag, local_path,
+                                 progress_callback, check_cancel):
+            """Remove the operation-owned remote archive even on failure."""
+            remote_path = f"/tmp/dockerpilot-export-{uuid.uuid4().hex}.tar"
+            check_cancel()
+            try:
+                execute_docker_command_via_ssh(
+                    server_config, f"save -o {remote_path} {shlex.quote(image_tag)}"
+                )
+                check_cancel()
+                self._download_file_from_server(
+                    server_config, remote_path, local_path, progress_callback
+                )
+            finally:
+                try:
+                    execute_command_via_ssh(
+                        server_config, f"rm -f {shlex.quote(remote_path)}"
+                    )
+                except Exception as exc:
+                    app.logger.warning("Could not clean remote export: %s",
+                                       _safe_error_message(exc))
 
         def _download_file_from_server(self, server_config, remote_path: str, local_path: str, progress_callback=None):
             """Download file from remote server via SFTP."""
