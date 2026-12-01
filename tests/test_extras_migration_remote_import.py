@@ -44,12 +44,12 @@ def importer(tmp_path):
     return resource, local, ssh, sftp, docker, command, connect
 
 
-@pytest.mark.parametrize("failure", [None, "probe", "connect", "open", "put", "stat", "size", "cancel", "load"])
+@pytest.mark.parametrize("failure", [None, "mkdir", "connect", "open", "put", "stat", "size", "cancel", "load"])
 def test_remote_import_cleanup(importer, failure):
     resource, local, ssh, sftp, docker, command, connect = importer
     cancel, progress, update = Mock(), Mock(), Mock()
-    if failure == "probe":
-        command.side_effect = ["fs 100 1 99 1% /tmp", OSError("probe"), ""]
+    if failure == "mkdir":
+        command.side_effect = ["fs 100 1 99 1% /tmp", OSError("mkdir")]
     elif failure == "connect":
         connect.side_effect = OSError(failure)
     elif failure == "open":
@@ -70,17 +70,19 @@ def test_remote_import_cleanup(importer, failure):
     else:
         assert resource._load_remote_image({}, str(local), progress, cancel, update, expected_sha256=DIGEST) == docker.return_value
     calls = [c.args[1] for c in command.call_args_list]
-    probe = shlex.split(calls[1])[1]
-    assert probe.startswith("/tmp/dockerpilot-import-") and probe.endswith(".tar.test")
-    assert calls[2] == f"rm -f {probe}"
-    archive = probe.removesuffix(".test")
+    directory = shlex.split(calls[1])[-1]
+    assert directory.startswith("/tmp/dockerpilot-import-")
+    assert calls[1] == f"mkdir -m 700 -- {directory}"
+    archive = directory + "/archive.tar"
+    if failure == "mkdir":
+        assert len(calls) == 2
+    else:
+        assert calls[2] == f"install -m 600 -- /dev/null {archive}"
+        assert calls[-2:] == [f"rm -f -- {archive}", f"rmdir -- {directory}"]
     if failure in (None, "put", "stat", "size", "cancel", "load"):
-        assert calls[-1] == f"rm -f {archive}"
         sftp.put.assert_called_once_with(str(local), archive, callback=progress)
         sftp.close.assert_called_once()
-    else:
-        assert len(calls) == 3
-    if failure not in ("probe", "connect"):
+    if failure not in ("mkdir", "connect"):
         ssh.close.assert_called_once()
     if failure not in (None, "load"):
         docker.assert_not_called()
@@ -104,10 +106,10 @@ def test_cleanup_failure_preserves_original_error(importer, caplog):
     sftp.put.side_effect = OSError("upload failed")
     sftp.close.side_effect = OSError("close failed")
     ssh.close.side_effect = OSError("close failed")
-    command.side_effect = ["fs 100 1 99 1% /tmp", "", "", OSError("cleanup failed")]
+    command.side_effect = ["fs 100 1 99 1% /tmp", "", "", OSError("cleanup failed"), ""]
     with pytest.raises(OSError, match="upload failed"):
         resource._load_remote_image({}, str(local), Mock(), Mock(), Mock(), expected_sha256=DIGEST)
-    assert "Could not clean remote import" in caplog.text
+    assert "Could not clean remote archive" in caplog.text
     assert "Could not close transfer connection" in caplog.text
     docker.assert_not_called()
 
@@ -135,7 +137,8 @@ def test_remote_checksum_blocks_load_and_cleans_archive(importer, response):
     with pytest.raises(RuntimeError, match="SHA-256"):
         resource._load_remote_image({}, str(local), Mock(), Mock(), Mock(), expected_sha256=DIGEST)
     archive = sftp.put.call_args.args[1]
-    command.assert_called_with({}, f"rm -f {archive}")
+    command.assert_any_call({}, f"rm -f -- {archive}")
+    command.assert_called_with({}, f"rmdir -- {Path(archive).parent}")
     docker.assert_not_called()
     sftp.close.assert_called_once()
     ssh.close.assert_called_once()

@@ -55,7 +55,8 @@ def test_remote_export_cleans_up(export, failure, tmp_path):
     args = shlex.split(docker.call_args.args[1])
     path = args[2]
     assert path.startswith("/tmp/dockerpilot-export-")
-    assert command.call_args.args == ({}, f"rm -f {path}")
+    command.assert_any_call({}, f"rm -f -- {path}")
+    command.assert_called_with({}, f"rmdir -- {Path(path).parent}")
     if failure in (None, "download"):
         sftp.get.assert_called_once_with(path, local, callback=progress)
         sftp.close.assert_called_once()
@@ -66,10 +67,10 @@ def test_remote_export_cleans_up(export, failure, tmp_path):
 def test_cleanup_failure_does_not_mask_export_failure(export, caplog, tmp_path):
     resource, _, _, docker, command = export
     docker.side_effect = RuntimeError("export failed")
-    command.side_effect = OSError("cleanup failed")
+    command.side_effect = lambda server, cmd: (_ for _ in ()).throw(OSError("cleanup failed")) if cmd.startswith("rm ") else ""
     with pytest.raises(RuntimeError, match="export failed"):
         resource._export_remote_image({}, "example:test", str(tmp_path / "image.tar"), Mock(), Mock())
-    assert "Could not clean remote export" in caplog.text
+    assert "Could not clean remote archive" in caplog.text
 
 
 def test_cancel_before_export_does_not_touch_remote(export):
@@ -97,7 +98,8 @@ def test_corrupt_or_empty_download_rejected(export, tmp_path, data, message):
     with pytest.raises(RuntimeError, match=message):
         resource._export_remote_image({}, "example:test", local, Mock(), Mock())
     remote = sftp.get.call_args.args[0]
-    command.assert_called_with({}, f"rm -f {remote}")
+    command.assert_any_call({}, f"rm -f -- {remote}")
+    command.assert_called_with({}, f"rmdir -- {Path(remote).parent}")
 
 
 def test_remote_export_returns_original_digest(export, tmp_path):

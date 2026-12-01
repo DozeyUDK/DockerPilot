@@ -36,6 +36,8 @@ def migration():
         if args[:2] == ["rm", "-f"]:
             archives.pop((server["id"], args[-1]), None)
             return ""
+        if args[0] in ("mkdir", "install", "rmdir"):
+            return ""
         raise AssertionError(cmd)
 
     def shell(server, script):
@@ -58,6 +60,7 @@ def migration():
         save_deployment_config=Mock(), infer_port_mapping_for_host_network=Mock(),
         execute_shell_script_via_ssh=shell,
     )()
+    resource._seal_remote_archive = Mock()
     resource._download_file_from_server = Mock(
         side_effect=lambda server, remote, local, **kw: Path(local).write_bytes(archives[(server["id"], remote)]))
     resource._upload_file_to_server = Mock(
