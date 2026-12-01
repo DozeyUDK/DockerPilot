@@ -41,6 +41,8 @@ def migration():
         save_deployment_config=Mock(), infer_port_mapping_for_host_network=Mock(),
         execute_shell_script_via_ssh=shell,
     )()
+    resource._require_source_volume = Mock()
+    resource._mount_archive_sha256 = Mock(return_value="a" * 64)
     return resource, docker, shell
 
 

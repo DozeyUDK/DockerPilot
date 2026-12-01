@@ -1,0 +1,141 @@
+"""Verify mount archives across both transfer legs before restoring any bytes."""
+import hashlib
+import logging
+import shlex
+import sys
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "DockerPilotExtras"))
+from backend.resources.migration import create_migration_resource
+
+SOURCE = {"id": "source"}
+TARGET = {"id": "target"}
+DATA = b"example archive data"
+DIGEST = hashlib.sha256(DATA).hexdigest()
+
+
+def volume(name):
+    return {"type": "volume", "name": name, "destination": "/data"}
+
+
+@pytest.fixture
+def migration():
+    docker = Mock(side_effect=lambda server, cmd: shlex.split(cmd)[-1] if cmd.startswith("volume inspect") else "")
+    archives = {}
+
+    def command(server, cmd):
+        args = shlex.split(cmd)
+        if args[0] == "sha256sum":
+            path = args[-1]
+            return hashlib.sha256(archives[(server["id"], path)]).hexdigest() + "  " + path
+        if args[:2] == ["rm", "-f"]:
+            archives.pop((server["id"], args[-1]), None)
+            return ""
+        raise AssertionError(cmd)
+
+    def shell(server, script):
+        if script.startswith("vol="):
+            path = next(token.split("=", 1)[1].rstrip(";") for token in shlex.split(script)
+                        if token.startswith("archive="))
+            if server is None:
+                Path(path).write_bytes(DATA)
+            else:
+                archives[(server["id"], path)] = DATA
+        return ""
+
+    command = Mock(side_effect=command)
+    shell = Mock(side_effect=shell)
+    resource = create_migration_resource(
+        Resource=object, app=SimpleNamespace(logger=logging.getLogger(__name__)),
+        request=None, datetime_cls=datetime, migration_progress={}, migration_cancel_flags={},
+        load_servers_config=Mock(), get_dockerpilot=Mock(),
+        execute_command_via_ssh=command, execute_docker_command_via_ssh=docker,
+        save_deployment_config=Mock(), infer_port_mapping_for_host_network=Mock(),
+        execute_shell_script_via_ssh=shell,
+    )()
+    resource._download_file_from_server = Mock(
+        side_effect=lambda server, remote, local, **kw: Path(local).write_bytes(archives[(server["id"], remote)]))
+    resource._upload_file_to_server = Mock(
+        side_effect=lambda server, local, remote, **kw: archives.__setitem__((server["id"], remote), Path(local).read_bytes()))
+    return resource, docker, shell, command, archives
+
+
+def run(resource, source=SOURCE, target=TARGET, mounts=None):
+    return resource._migrate_mount_data_between_servers(
+        "demo", {"mounts": mounts or [volume("data-volume")]}, source, target, Mock(), Mock())
+
+
+@pytest.mark.parametrize("source,target", [(None, TARGET), (SOURCE, None), (SOURCE, TARGET)])
+def test_verified_archive_restores(migration, source, target):
+    resource, docker, shell, command, archives = migration
+    assert run(resource, source, target)["total_migrated"] == 1
+    assert "docker volume inspect" in shell.call_args_list[0].args[1]
+    assert "tar -xpf" in shell.call_args_list[-1].args[1]
+    assert not archives
+
+
+@pytest.mark.parametrize("leg", ["download", "upload"])
+def test_same_size_corruption_blocks_restore(migration, leg):
+    resource, docker, shell, command, archives = migration
+    corrupt = b"x" * len(DATA)
+    if leg == "download":
+        resource._download_file_from_server.side_effect = lambda server, remote, local, **kw: Path(local).write_bytes(corrupt)
+    else:
+        resource._upload_file_to_server.side_effect = lambda server, local, remote, **kw: archives.__setitem__((server["id"], remote), corrupt)
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        run(resource)
+    assert shell.call_count == 1
+    if leg == "download":
+        resource._upload_file_to_server.assert_not_called()
+    assert not archives
+
+
+@pytest.mark.parametrize("bad", ["", None, "a" * 64, "a" * 64 + "  /wrong", "invalid"])
+def test_malformed_remote_checksum_fails_closed(migration, bad):
+    resource, _, shell, command, _ = migration
+    command.side_effect = None
+    command.return_value = bad
+    with pytest.raises(RuntimeError, match="Invalid remote mount archive SHA-256"):
+        run(resource)
+    resource._download_file_from_server.assert_not_called()
+    assert shell.call_count == 1
+
+
+@pytest.mark.parametrize("missing", ["", None, "other-volume"])
+def test_missing_source_volume_blocks_all_archiving(migration, missing):
+    resource, docker, shell, _, _ = migration
+    def inspect(server, cmd):
+        args = shlex.split(cmd)
+        if args[:2] == ["volume", "inspect"]:
+            return missing if args[-1] == "z-missing" else args[-1]
+        return ""
+    docker.side_effect = inspect
+    with pytest.raises(RuntimeError, match="Source volume missing"):
+        run(resource, mounts=[volume("a-present"), volume("z-missing")])
+    shell.assert_not_called()
+
+
+def test_source_volume_disappears_before_archive(migration):
+    resource, docker, shell, _, _ = migration
+    docker.side_effect = ["", "data-volume", ""]
+    with pytest.raises(RuntimeError, match="Source volume missing"):
+        run(resource)
+    shell.assert_not_called()
+
+
+def test_local_sha256_streaming_and_cancellation(migration, tmp_path):
+    resource, _, _, _, _ = migration
+    path = tmp_path / "archive.tar"
+    data = b"x" * (2 * 1024 * 1024 + 1)
+    path.write_bytes(data)
+    cancel = Mock()
+    assert resource._mount_archive_sha256(None, str(path), cancel) == hashlib.sha256(data).hexdigest()
+    assert cancel.call_count >= 4
+    cancel.side_effect = RuntimeError("cancelled")
+    with pytest.raises(RuntimeError, match="cancelled"):
+        resource._mount_archive_sha256(None, str(path), cancel)
