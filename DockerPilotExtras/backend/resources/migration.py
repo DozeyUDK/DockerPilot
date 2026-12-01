@@ -23,6 +23,20 @@ from backend.services.migration_runner import MigrationRunner, MigrationSpec
 
 _MAX_SAFE_ERROR_LENGTH = 500
 
+_BIND_SKIP_PREFIXES = (
+    '/proc',
+    '/sys',
+    '/dev',
+    '/run',
+    '/var/run',
+    '/etc/hosts',
+    '/etc/hostname',
+    '/etc/resolv.conf',
+    '/etc/localtime',
+    '/etc/timezone',
+    '/var/run/docker.sock',
+)
+
 # Linux Docker/runc system-path defaults from the Docker Engine HostConfig
 # schema. Only these known baseline restrictions are replayable through Docker
 # CLI defaults; custom path policies require a manual deployment.
@@ -556,7 +570,10 @@ def create_migration_resource(
                     try:
                         baseline = self._stopped_source_snapshot(source_server, source_container_id, image_id)
                         source_volumes = self._source_volume_names(container_config)
-                        self._check_shared_volume_writers(source_server, source_volumes)
+                        source_binds = self._source_bind_paths(container_config)
+                        bind_baseline = self._check_shared_volume_writers(
+                            source_server, source_volumes, bind_paths=source_binds
+                        )
                     except Exception as exc:
                         message = "Source data preflight failed: " + _redact_sensitive_text(exc)
                         update_progress('failed', 0, message)
@@ -566,7 +583,10 @@ def create_migration_resource(
                         check_cancel()
                         if self._stopped_source_snapshot(source_server, source_container_id, image_id) != baseline:
                             raise RuntimeError("Source lifecycle changed during data migration; refusing cutover.")
-                        self._check_shared_volume_writers(source_server, source_volumes)
+                        if self._check_shared_volume_writers(
+                            source_server, source_volumes, bind_paths=source_binds
+                        ) != bind_baseline:
+                            raise RuntimeError("Source bind path changed during data migration.")
 
                 if not copy_only:
                     # Step 1.5: Save deployment config (YAML) for proper container recreation
@@ -1414,10 +1434,43 @@ def create_migration_resource(
                 raise ValueError("Invalid source volume name.")
             return names
 
-        def _check_shared_volume_writers(self, server, names):
-            """Reject observed active RW users of the exact source named volumes."""
-            if not names:
-                return
+        def _source_bind_paths(self, config):
+            mounts = config.get("mounts") or []
+            paths = (
+                {(m.get("source") or "").strip() for m in mounts
+                 if (m.get("type") or "").strip() == "bind"}
+                if mounts else
+                {str(path).strip() for path in (config.get("volumes") or {})
+                 if str(path).startswith("/")}
+            )
+            return {path for path in paths if path and path != "/"
+                    and not any(path.startswith(prefix) for prefix in _BIND_SKIP_PREFIXES)}
+
+        def _resolve_bind_path(self, server, path):
+            if (not isinstance(path, str) or not path.startswith("/")
+                    or any(char in path for char in ("\n", "\r", "\0"))):
+                raise RuntimeError("Invalid source bind path.")
+            output = execute_command_via_ssh(
+                server, shlex.join(["realpath", "-e", "--", path])
+            )
+            if not isinstance(output, str):
+                raise RuntimeError("Could not resolve source bind path.")
+            resolved = output.removesuffix("\n")
+            if (not resolved.startswith("/") or resolved.startswith("//")
+                    or posixpath.normpath(resolved) != resolved
+                    or any(char in resolved for char in ("\n", "\r", "\0"))):
+                raise RuntimeError("Could not resolve source bind path.")
+            return resolved
+
+        def _bind_paths_overlap(self, first, second):
+            return posixpath.commonpath([first, second]) in (first, second)
+
+        def _check_shared_volume_writers(self, server, names, *, bind_paths=()):
+            """Reject observed active RW users of named volumes or overlapping binds."""
+            resolved = {path: self._resolve_bind_path(server, path) for path in sorted(bind_paths)}
+            if not names and not resolved:
+                return resolved
+            cache = dict(resolved)
             output = execute_docker_command_via_ssh(
                 server, "container ls --all --quiet --no-trunc"
             )
@@ -1457,6 +1510,18 @@ def create_migration_resource(
                     for mount in mounts:
                         if not isinstance(mount, dict) or not isinstance(mount.get("Type"), str):
                             raise RuntimeError("Invalid source mount inventory.")
+                        if mount["Type"] == "bind" and resolved and not stopped and mount.get("RW") is not False:
+                            path = mount.get("Source")
+                            if not isinstance(path, str):
+                                raise RuntimeError("Invalid source bind inventory.")
+                            if path not in cache:
+                                cache[path] = self._resolve_bind_path(server, path)
+                            if any(self._bind_paths_overlap(cache[path], source)
+                                   for source in resolved.values()):
+                                raise RuntimeError(
+                                    f"Source bind mount has a potential active writer "
+                                    f"(container {cid[:12]}); stop shared writers before copying."
+                                )
                         if mount["Type"] != "volume":
                             continue
                         name = mount.get("Name")
@@ -1469,6 +1534,7 @@ def create_migration_resource(
                             )
                 if observed != set(batch):
                     raise RuntimeError("Incomplete source container inspection.")
+            return resolved
 
         def _stopped_source_snapshot(self, server, source_id, image_id):
             """Observe a stopped source by immutable ID and capture lifecycle markers."""
@@ -1942,19 +2008,7 @@ def create_migration_resource(
                 return summary
     
             # Skip dangerous/system bind mounts.
-            bind_skip_prefixes = (
-                '/proc',
-                '/sys',
-                '/dev',
-                '/run',
-                '/var/run',
-                '/etc/hosts',
-                '/etc/hostname',
-                '/etc/resolv.conf',
-                '/etc/localtime',
-                '/etc/timezone',
-                '/var/run/docker.sock',
-            )
+
     
             transferable = []
             for mount in mounts:
@@ -1974,7 +2028,7 @@ def create_migration_resource(
                         container_config.setdefault('skipped_bind_mounts', []).append(source)
                         record_skip(mount, 'root_path')
                         continue
-                    if any(source.startswith(prefix) for prefix in bind_skip_prefixes):
+                    if any(source.startswith(prefix) for prefix in _BIND_SKIP_PREFIXES):
                         app.logger.info(f"Skipping system bind mount during data migration: {source} -> {destination}")
                         container_config.setdefault('skipped_bind_mounts', []).append(source)
                         record_skip(mount, 'system_path')

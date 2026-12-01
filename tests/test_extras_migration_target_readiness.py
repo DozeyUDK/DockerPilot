@@ -115,7 +115,7 @@ def test_inspect_failure_and_cancel(ready):
 
 
 @pytest.mark.parametrize("target_id", ["local", "target"])
-@pytest.mark.parametrize("outcome", ["ready", "not_ready", "stop_failure", "keep_source", "preflight_ports", "preflight_arch", "preflight_error", "source_running", "source_restarted", "source_changed_after_copy", "source_stopped", "source_shared_writer", "source_writer_after_copy"])
+@pytest.mark.parametrize("outcome", ["ready", "not_ready", "stop_failure", "keep_source", "preflight_ports", "preflight_arch", "preflight_error", "source_running", "source_restarted", "source_changed_after_copy", "source_stopped", "source_shared_writer", "source_writer_after_copy", "source_bind_changed"])
 def test_cutover_order(monkeypatch, target_id, outcome):
     events = []
     source_id = "d" * 64
@@ -179,7 +179,14 @@ def test_cutover_order(monkeypatch, target_id, outcome):
         }
     resource._check_shared_volume_writers = Mock()
     resource._stopped_source_snapshot = Mock(return_value=("start", "finish", 0))
-    if outcome == "source_shared_writer":
+    if outcome == "source_bind_changed":
+        resource._extract_container_config_from_inspect.return_value = {
+            "mounts": [{"type": "bind", "source": "/srv/data", "destination": "/data"}]
+        }
+        resource._check_shared_volume_writers.side_effect = [
+            {"/srv/data": "/srv/original"}, {"/srv/data": "/srv/replaced"}
+        ]
+    elif outcome == "source_shared_writer":
         resource._check_shared_volume_writers.side_effect = RuntimeError("potential active writer")
     elif outcome == "source_writer_after_copy":
         resource._check_shared_volume_writers.side_effect = [
@@ -226,10 +233,12 @@ def test_cutover_order(monkeypatch, target_id, outcome):
         context.begin_finalization.assert_not_called()
         resource._migrate_mount_data_between_servers.assert_not_called()
         assert events == []
-    elif outcome in ("source_running", "source_restarted", "source_shared_writer"):
+    elif outcome in ("source_running", "source_restarted", "source_shared_writer", "source_bind_changed"):
         body, status = result
         assert status == 409
         assert body["code"] == "SOURCE_DATA_NOT_QUIESCENT"
+        if outcome == "source_bind_changed":
+            assert "Source bind path changed" in body["error"]
         context.begin_finalization.assert_not_called()
         resource._migrate_mount_data_between_servers.assert_not_called()
         assert events == []
