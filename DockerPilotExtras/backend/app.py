@@ -46,6 +46,7 @@ from backend.resources.auth import create_auth_resources
 from backend.resources.commands import create_command_resources
 from backend.resources.environment import create_environment_resources
 from backend.resources.migration import create_migration_resource
+from backend.resources.migration_recovery import create_recovery_resources
 from backend.resources.migration_async import create_async_migration_resources
 from backend.resources.pipeline import create_pipeline_resources
 from backend.resources.promotion import create_promotion_resources
@@ -1262,6 +1263,15 @@ ContainerMigrate = create_migration_resource(
 )
 
 
+MigrationRecoveryCollection, MigrationRecoveryDetail = create_recovery_resources(
+    Resource=Resource, request=request,
+    directory=app.config["CONFIG_DIR"] / "migration-recovery",
+    load_servers_config=lambda: globals()["load_servers_config"](),
+    execute_docker=execute_docker_command_via_ssh,
+    execute_command=execute_command_via_ssh,
+    access_allowed=lambda: not DEMO_MODE,
+)
+
 _migration_job_registry = MigrationJobRegistry()
 _migration_service = MigrationService(
     ContainerMigrate.migration_runner,
@@ -1470,6 +1480,8 @@ register_api_routes(
     ContainerMigrate=ContainerMigrate,
     ContainerMigrationCollection=ContainerMigrationCollection,
     ContainerMigrationJob=ContainerMigrationJob,
+    MigrationRecoveryCollection=MigrationRecoveryCollection,
+    MigrationRecoveryDetail=MigrationRecoveryDetail,
     ContainerCopyPlan=ContainerCopyPlan,
     ContainerCopyStart=ContainerCopyStart,
     MigrationProgress=MigrationProgress,

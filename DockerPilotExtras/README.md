@@ -648,3 +648,24 @@ The journal is an observation log, not a transactional rollback or durable
 job queue. Records are retained; administrators should archive/remove
 reviewed records according to local retention policy. No automated cleanup
 of Docker resources is performed.
+
+Recovery journals can also be inspected through the read-only authenticated
+API (disabled in demo mode):
+
+- `GET /api/containers/migration-recovery` — list journal IDs and statuses;
+  use the returned `next_cursor` as `?after=...` for the next page (100 entries).
+- `GET /api/containers/migration-recovery/<journal_id>` — read a journal
+  without contacting Docker hosts.
+- `GET /api/containers/migration-recovery/<journal_id>?reconcile=true` —
+  observe resources on the currently configured target. This checks Docker
+  inventories and host bind path metadata, without modifying resources.
+
+Version 1 journals record a server registration ID, not an immutable engine
+identity. The report therefore identifies the currently observed Docker
+engine but never claims it is the original destination. A name match is not
+proof of ownership; an ID mismatch may mean the name was reused. Inventory
+failure is `unknown`, not absence. `not_observed` only describes a successful
+inventory at the time of the request. A bind path stat is a host observation,
+not proof of the filesystem mounted inside the Docker engine. In-progress
+records may belong to a live operation. No journal status is changed by
+reconciliation, and no cleanup is authorized.
