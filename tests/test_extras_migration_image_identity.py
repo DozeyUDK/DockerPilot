@@ -64,6 +64,11 @@ def test_identity_checked_before_finalization(monkeypatch, source_id, target_id,
     resource._export_remote_image = Mock(return_value="a" * 64)
     resource._archive_sha256 = Mock(return_value=("b" if corrupt_archive else "a") * 64)
     resource._load_remote_image = Mock()
+    resource._get_server_architecture = Mock(return_value="linux/amd64")
+    resource._validate_architecture_compatibility = Mock(return_value={
+        "target_arch": "linux/amd64", "image_platform": "linux/amd64", "migration_possible": True
+    })
+    resource._check_port_availability = Mock(return_value=[])
     def fake_run(args, **kwargs):
         if args[:2] == ["docker", "save"]:
             Path(args[args.index("-o") + 1]).write_bytes(b"image")

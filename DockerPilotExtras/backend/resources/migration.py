@@ -766,6 +766,26 @@ def create_migration_resource(
                     update_progress('failed', 0, conflict)
                     return {'error': conflict}, 409
 
+                try:
+                    source_arch = self._get_server_architecture(source_server)
+                    arch_validation = self._validate_architecture_compatibility(target_server, image_id)
+                    target_arch = arch_validation["target_arch"]
+                    target_arch_for_run = arch_validation["image_platform"]
+                    if arch_validation.get("migration_possible") is not True:
+                        message = "Target cannot execute the image platform; required emulation is unavailable."
+                        update_progress('failed', 0, message)
+                        return {'error': message, 'code': 'EMULATION_UNAVAILABLE'}, 400
+                    conflicts = self._check_port_availability(target_server, container_config.get('port_mapping', {}))
+                    if conflicts:
+                        message = "Port(s) already in use on target server: " + ", ".join(conflicts)
+                        update_progress('failed', 0, message)
+                        return {'error': message, 'code': 'TARGET_PORT_CONFLICT'}, 409
+                    check_cancel()
+                except Exception as exc:
+                    message = "Target preflight failed: " + _redact_sensitive_text(exc)
+                    update_progress('failed', 0, message)
+                    return {'error': message, 'code': 'TARGET_PREFLIGHT_FAILED'}, 500
+
                 # Mount transfer and container creation cannot be rolled back atomically.
                 if operation_context is not None:
                     operation_context.begin_finalization()
@@ -874,37 +894,6 @@ def create_migration_resource(
                         update_progress('failed', 0, error_msg)
                         return {'error': error_msg}, 500
                 
-                # Step 5: Pre-flight checks before creating container
-                update_progress('validating', 89, 'Validating target server compatibility...')
-                check_cancel()
-                
-                try:
-                    # Check CPU architecture compatibility
-                    source_arch = self._get_server_architecture(source_server if source_server_id != 'local' else None)
-                    target_arch = self._get_server_architecture(target_server)
-                    
-                    app.logger.info(f"Source server architecture: {source_arch}, Target server architecture: {target_arch}")
-                    
-                    # Check if architectures differ
-                    if source_arch != target_arch:
-                        app.logger.warning(f"Architecture mismatch: source={source_arch}, target={target_arch}")
-                        # Will add --platform flag to docker run command
-                    
-                    # Check port availability on target server
-                    port_conflicts = self._check_port_availability(target_server, container_config.get('port_mapping', {}))
-                    if port_conflicts:
-                        conflict_ports = ', '.join(port_conflicts)
-                        error_msg = f"Port(s) already in use on target server: {conflict_ports}. Please stop the containers using these ports or choose different ports."
-                        update_progress('failed', 0, error_msg)
-                        return {'error': error_msg}, 400
-                    
-                except Exception as e:
-                    app.logger.warning(
-                        "Pre-flight checks failed (continuing anyway): %s",
-                        _safe_error_message(e),
-                    )
-                    # Don't fail migration on pre-flight check errors, but log them
-                
                 # Step 6: Create and run container on target server
                 update_progress('creating', 90, 'Creating and starting container on target server...')
                 check_cancel()
@@ -918,215 +907,16 @@ def create_migration_resource(
                 app.logger.info(f"Creating container on target server using image tag: {target_image_tag}...")
                 try:
                     
-                    # Validate architecture compatibility and get platform flag
-                    # This function detects both target server and image platform, and determines
-                    # if --platform flag is needed for cross-architecture execution
-                    arch_validation = self._validate_architecture_compatibility(
-                        target_server,
-                        target_image_tag
-                    )
-                    
-                    # Get source server architecture for logging
-                    source_arch = self._get_server_architecture(source_server if source_server_id != 'local' else None)
-                    
-                    # Use platform flag from validation (this is the image's platform)
-                    # This ensures Docker uses the correct architecture or attempts emulation
-                    # ALWAYS prefer image platform over target server architecture
-                    image_platform = arch_validation.get('image_platform')
-                    platform_flag = arch_validation.get('platform_flag')
-                    target_server_arch = arch_validation.get('target_arch')
-                    
-                    app.logger.info(
-                        f"Architecture validation results: "
-                        f"target_server={target_server_arch}, "
-                        f"image_platform={image_platform}, "
-                        f"platform_flag={platform_flag}, "
-                        f"compatible={arch_validation.get('compatible')}, "
-                        f"needs_emulation={arch_validation.get('needs_emulation')}"
-                    )
-                    
-                    # Use image platform if available, otherwise use target arch
-                    # This is critical: we MUST use image's platform, not target server's
-                    target_arch_for_run = image_platform if image_platform else (platform_flag if platform_flag else target_server_arch)
-                    
-                    # If we still don't have a platform, try to detect it directly
-                    if not target_arch_for_run:
-                        app.logger.warning("Could not determine platform from validation, attempting direct detection...")
-                        detected_platform = self._get_image_platform(target_server, target_image_tag)
-                        if detected_platform:
-                            target_arch_for_run = detected_platform
-                            app.logger.info(f"Directly detected image platform: {detected_platform}")
-                        else:
-                            # Last resort: try to get platform from docker inspect on remote server
-                            app.logger.warning("Direct detection failed, trying docker inspect on remote server...")
-                            try:
-                                if target_server_id != 'local':
-                                    # Try to get ImageManifestDescriptor.platform from docker inspect JSON
-                                    inspect_output = execute_docker_command_via_ssh(
-                                        target_server,
-                                        f"inspect {target_image_tag}",
-                                        check_exit_status=False
-                                    )
-                                    if inspect_output:
-                                        inspect_data = json.loads(inspect_output)
-                                        if isinstance(inspect_data, list) and len(inspect_data) > 0:
-                                            manifest_descriptor = inspect_data[0].get('ImageManifestDescriptor', {})
-                                            if manifest_descriptor:
-                                                platform_info = manifest_descriptor.get('platform', {})
-                                                if platform_info:
-                                                    arch = platform_info.get('architecture', '').lower()
-                                                    os_type = platform_info.get('os', 'linux').lower()
-                                                    variant = platform_info.get('variant', '').lower()
-                                                    
-                                                    if variant:
-                                                        target_arch_for_run = f'{os_type}/{arch}/{variant}'
-                                                    else:
-                                                        target_arch_for_run = f'{os_type}/{arch}'
-                                                    
-                                                    app.logger.info(f"Detected platform from ImageManifestDescriptor on remote: {target_arch_for_run}")
-                            except Exception as e:
-                                app.logger.warning("Failed to get platform from remote docker inspect: %s", _safe_error_message(e))
-                            
-                            # Final fallback: use target server architecture (but this is wrong for cross-arch!)
-                            if not target_arch_for_run:
-                                target_arch_for_run = target_server_arch
-                                app.logger.error(
-                                    f"WARN  CRITICAL: Could not detect image platform! "
-                                    f"Using target server architecture as fallback: {target_arch_for_run}. "
-                                    f"This may cause 'exec format error' if image architecture differs!"
-                                )
-                    
-                    # Final check: if image platform is different from target server, we MUST use image platform
-                    if image_platform and target_server_arch and image_platform != target_server_arch:
-                        if target_arch_for_run != image_platform:
-                            app.logger.warning(
-                                f"WARN  Platform mismatch detected! "
-                                f"Image platform ({image_platform}) differs from target server ({target_server_arch}). "
-                                f"Overriding target_arch_for_run to use image platform: {image_platform}"
-                            )
-                            target_arch_for_run = image_platform
-                    
-                    app.logger.info(f"Final target_arch_for_run: {target_arch_for_run} (will be used for --platform flag)")
-                    
-                    # Check if migration is possible
-                    migration_possible = arch_validation.get('migration_possible', True)
-                    app.logger.info(
-                        f"SEARCH Migration possibility check: "
-                        f"migration_possible={migration_possible}, "
-                        f"compatible={arch_validation.get('compatible')}, "
-                        f"needs_emulation={arch_validation.get('needs_emulation')}, "
-                        f"emulation_supported={arch_validation.get('emulation_supported')}"
-                    )
-                    
-                    if not migration_possible:
-                        error_msg = (
-                            f"Cannot migrate container: Image architecture ({arch_validation.get('image_platform')}) "
-                            f"does not match target server ({arch_validation.get('target_arch')}), "
-                            f"and emulation is not available. {arch_validation.get('emulation_message', '')} "
-                            f"To enable emulation on Raspberry Pi, install: "
-                            f"sudo apt-get update && sudo apt-get install -y qemu-user-static binfmt-support"
-                        )
-                        app.logger.error(f"ERROR BLOCKING MIGRATION: {error_msg}")
-                        update_progress('failed', 0, error_msg)
-                        
-                        # Explicit error payload for frontend to display a hard-blocking message
-                        return {
-                            'success': False,
-                            'error': error_msg,
-                            'code': 'EMULATION_UNAVAILABLE',
-                            'details': {
-                                'image_platform': arch_validation.get('image_platform'),
-                                'target_arch': arch_validation.get('target_arch'),
-                                'needs_emulation': arch_validation.get('needs_emulation'),
-                                'emulation_supported': arch_validation.get('emulation_supported'),
-                                'emulation_message': arch_validation.get('emulation_message')
-                            }
-                        }, 400
-                    
-                    # Extra hard guard: if image != target arch and emulation not supported, abort (defensive)
-                    if arch_validation.get('needs_emulation') and not arch_validation.get('emulation_supported'):
-                        error_msg = (
-                            f"Architecture mismatch (image={arch_validation.get('image_platform')}, "
-                            f"target={arch_validation.get('target_arch')}) and emulation not supported. "
-                            f"Migration aborted to avoid exec format error."
-                        )
-                        app.logger.error(f"ERROR HARD BLOCK: {error_msg}")
-                        update_progress('failed', 0, error_msg)
-                        return {
-                            'success': False,
-                            'error': error_msg,
-                            'code': 'EMULATION_UNAVAILABLE',
-                            'details': {
-                                'image_platform': arch_validation.get('image_platform'),
-                                'target_arch': arch_validation.get('target_arch'),
-                                'needs_emulation': arch_validation.get('needs_emulation'),
-                                'emulation_supported': arch_validation.get('emulation_supported'),
-                                'emulation_message': arch_validation.get('emulation_message')
-                            }
-                        }, 400
-                    
-                    if arch_validation.get('needs_emulation'):
-                        if arch_validation.get('emulation_supported'):
-                            app.logger.warning(
-                                f"WARN  Cross-architecture execution detected. "
-                                f"Image ({arch_validation.get('image_platform')}) will run on "
-                                f"target server ({arch_validation.get('target_arch')}) with emulation. "
-                                f"{arch_validation.get('emulation_message', '')}"
-                            )
-                        else:
-                            # This should not happen if migration_possible check above works, but just in case
-                            error_msg = (
-                                f"Cannot migrate: Emulation required but not available. "
-                                f"{arch_validation.get('emulation_message', '')}"
-                            )
-                            app.logger.error(f"ERROR {error_msg}")
-                            update_progress('failed', 0, error_msg)
-                            return {'error': error_msg}, 400
-                    
-                    # Log container config before building docker run command
-                    app.logger.info(f"Container config for docker run: image={target_image_tag}, ports={container_config.get('port_mapping', {})}, env={len(container_config.get('environment', {}))} vars, volumes={len(container_config.get('volumes', {}))} mounts")
-                    
-                    # Final safety check: ensure target_arch_for_run is set
-                    if not target_arch_for_run:
-                        app.logger.error(
-                            f"ERROR CRITICAL: target_arch_for_run is None! "
-                            f"This will cause 'exec format error'. "
-                            f"Attempting emergency platform detection..."
-                        )
-                        # Emergency fallback: try to get platform from ImageManifestDescriptor
-                        try:
-                            if target_server_id == 'local':
-                                pilot = get_dockerpilot()
-                                image = pilot.client.images.get(target_image_tag)
-                                manifest = image.attrs.get('ImageManifestDescriptor', {})
-                                if manifest:
-                                    platform_info = manifest.get('platform', {})
-                                    if platform_info:
-                                        arch = platform_info.get('architecture', '').lower()
-                                        os_type = platform_info.get('os', 'linux').lower()
-                                        target_arch_for_run = f'{os_type}/{arch}'
-                                        app.logger.info(f"Emergency detection: {target_arch_for_run}")
-                            else:
-                                # Remote server - use docker inspect
-                                inspect_output = execute_docker_command_via_ssh(
-                                    target_server,
-                                    f"inspect {target_image_tag}",
-                                    check_exit_status=False
-                                )
-                                if inspect_output:
-                                    inspect_data = json.loads(inspect_output)
-                                    if isinstance(inspect_data, list) and len(inspect_data) > 0:
-                                        manifest = inspect_data[0].get('ImageManifestDescriptor', {})
-                                        if manifest:
-                                            platform_info = manifest.get('platform', {})
-                                            if platform_info:
-                                                arch = platform_info.get('architecture', '').lower()
-                                                os_type = platform_info.get('os', 'linux').lower()
-                                                target_arch_for_run = f'{os_type}/{arch}'
-                                                app.logger.info(f"Emergency detection (remote): {target_arch_for_run}")
-                        except Exception as e:
-                            app.logger.error("Emergency platform detection failed: %s", _safe_error_message(e))
-                    
+                    # Recheck mutable port and platform conditions before creating the container.
+                    arch_validation = self._validate_architecture_compatibility(target_server, image_id)
+                    if (arch_validation.get("migration_possible") is not True
+                            or arch_validation["target_arch"] != target_arch
+                            or arch_validation["image_platform"] != target_arch_for_run):
+                        raise RuntimeError("Target architecture or emulation changed after preflight.")
+                    conflicts = self._check_port_availability(target_server, container_config.get('port_mapping', {}))
+                    if conflicts:
+                        raise RuntimeError("Port(s) already in use on target server: " + ", ".join(conflicts))
+
                     # Build docker run command from config
                     # Use platform_flag (image platform) for target_arch parameter
                     docker_run_cmd = self._build_docker_run_command(
@@ -1136,22 +926,6 @@ def create_migration_resource(
                         target_arch=target_arch_for_run,
                         source_arch=source_arch
                     )
-                    
-                    # Verify that --platform flag is in the command
-                    if target_arch_for_run and f'--platform {target_arch_for_run}' not in docker_run_cmd:
-                        app.logger.error(
-                            f"ERROR CRITICAL: --platform flag is missing from docker run command! "
-                            f"target_arch_for_run={target_arch_for_run}"
-                        )
-                        # Force add the platform flag
-                        # Find where 'run' is and add --platform after it
-                        parts = docker_run_cmd.split()
-                        if 'run' in parts:
-                            run_idx = parts.index('run')
-                            parts.insert(run_idx + 1, '--platform')
-                            parts.insert(run_idx + 2, target_arch_for_run)
-                            docker_run_cmd = ' '.join(parts)
-                            app.logger.info("Added missing platform flag to docker run command")
                     
                     app.logger.info(
                         "Prepared docker run command for %s "
@@ -2328,517 +2102,138 @@ def create_migration_resource(
             return summary
         
         def _get_server_architecture(self, server_config=None):
-            """Get CPU architecture of a server (local or remote)"""
-            try:
-                # Check if this is local server (None or id == 'local')
-                is_local = server_config is None or server_config.get('id') == 'local'
-                
-                if is_local:
-                    # Local server
-                    import platform
-                    machine = platform.machine().lower()
-                    if 'arm64' in machine or 'aarch64' in machine:
-                        return 'linux/arm64'
-                    elif 'amd64' in machine or 'x86_64' in machine:
-                        return 'linux/amd64'
-                    elif 'arm' in machine:
-                        return 'linux/arm/v7'
-                    return f'linux/{machine}'
-                else:
-                    # Remote server - check via SSH
-                    arch_output = execute_command_via_ssh(server_config, "uname -m", check_exit_status=False)
-                    if arch_output:
-                        arch = arch_output.strip().lower()
-                        # Normalize architecture names
-                        if 'arm64' in arch or 'aarch64' in arch:
-                            return 'linux/arm64'
-                        elif 'amd64' in arch or 'x86_64' in arch:
-                            return 'linux/amd64'
-                        elif 'arm' in arch:
-                            return 'linux/arm/v7'
-                        return f'linux/{arch}'
-            except Exception as e:
-                app.logger.warning("Could not determine server architecture: %s", _safe_error_message(e))
-                return None
-        
+            """Query the Docker engine, not the orchestrator host CPU."""
+            output = execute_docker_command_via_ssh(
+                server_config, "version --format '{{.Server.Os}}/{{.Server.Arch}}'"
+            )
+            if not isinstance(output, str) or not re.fullmatch(r"[a-z0-9]+/[a-z0-9]+", output.strip()):
+                raise RuntimeError("Could not verify Docker engine architecture.")
+            return output.strip()
+
         def _get_image_platform(self, server_config, image_tag):
-            """Get platform/architecture of a Docker image
-            
-            Tries multiple methods to detect platform:
-            1. ImageManifestDescriptor.platform (most reliable for loaded images)
-            2. Architecture/Os/Variant from image attributes
-            3. Fallback to docker inspect with format
-            
-            Returns:
-                str: Platform in format 'linux/amd64', 'linux/arm64', etc. or None if cannot determine
-            """
-            try:
-                is_local = server_config is None or server_config.get('id') == 'local'
-                
-                if is_local:
-                    # Local server - use Docker SDK
-                    try:
-                        from docker import get_docker_client
-                        client = get_docker_client()
-                        image = client.images.get(image_tag)
-                        
-                        # Method 1: Try ImageManifestDescriptor.platform (most reliable)
-                        # This is especially important for images loaded via docker load
-                        try:
-                            # Get full inspect JSON
-                            import json
-                            inspect_json = image.attrs
-                            
-                            # Check ImageManifestDescriptor.platform
-                            manifest_descriptor = inspect_json.get('ImageManifestDescriptor', {})
-                            if manifest_descriptor:
-                                platform_info = manifest_descriptor.get('platform', {})
-                                if platform_info:
-                                    arch = platform_info.get('architecture', '').lower()
-                                    os_type = platform_info.get('os', 'linux').lower()
-                                    variant = platform_info.get('variant', '').lower()
-                                    
-                                    # Build platform string
-                                    if variant:
-                                        platform = f'{os_type}/{arch}/{variant}'
-                                    else:
-                                        platform = f'{os_type}/{arch}'
-                                    
-                                    app.logger.info(f"Detected image platform from ImageManifestDescriptor: {platform}")
-                                    return platform
-                        except Exception as e:
-                            app.logger.debug(f"Could not get platform from ImageManifestDescriptor: {e}")
-                        
-                        # Method 2: Get architecture from image attributes
-                        arch = image.attrs.get('Architecture', '').lower()
-                        os_type = image.attrs.get('Os', 'linux').lower()
-                        variant = image.attrs.get('Variant', '').lower()
-                        
-                        if arch:
-                            # Normalize to Docker platform format
-                            if 'arm64' in arch or 'aarch64' in arch:
-                                platform = f'{os_type}/arm64'
-                            elif 'amd64' in arch or 'x86_64' in arch:
-                                platform = f'{os_type}/amd64'
-                            elif 'arm' in arch:
-                                if variant and ('v7' in variant or 'v6' in variant):
-                                    platform = f'{os_type}/arm/v7'
-                                else:
-                                    platform = f'{os_type}/arm64'
-                            else:
-                                platform = f'{os_type}/{arch}'
-                            
-                            app.logger.info(f"Detected image platform from attributes: {platform}")
-                            return platform
-                        
-                        return None
-                    except Exception as e:
-                        app.logger.debug(f"Could not get image platform via Docker SDK: {e}")
-                        return None
-                else:
-                    # Remote server - use docker inspect via SSH
-                    try:
-                        # Method 1: Try to get ImageManifestDescriptor.platform from full JSON
-                        try:
-                            import json
-                            inspect_json_output = execute_docker_command_via_ssh(
-                                server_config,
-                                f"inspect {image_tag}",
-                                check_exit_status=False
-                            )
-                            if inspect_json_output:
-                                inspect_data = json.loads(inspect_json_output)
-                                if isinstance(inspect_data, list) and len(inspect_data) > 0:
-                                    manifest_descriptor = inspect_data[0].get('ImageManifestDescriptor', {})
-                                    if manifest_descriptor:
-                                        platform_info = manifest_descriptor.get('platform', {})
-                                        if platform_info:
-                                            arch = platform_info.get('architecture', '').lower()
-                                            os_type = platform_info.get('os', 'linux').lower()
-                                            variant = platform_info.get('variant', '').lower()
-                                            
-                                            if variant:
-                                                platform = f'{os_type}/{arch}/{variant}'
-                                            else:
-                                                platform = f'{os_type}/{arch}'
-                                            
-                                            app.logger.info(f"Detected image platform from ImageManifestDescriptor (remote): {platform}")
-                                            return platform
-                        except json.JSONDecodeError:
-                            app.logger.debug("Could not parse docker inspect JSON")
-                        except Exception as e:
-                            app.logger.debug(f"Could not get platform from ImageManifestDescriptor (remote): {e}")
-                        
-                        # Method 2: Use docker inspect with format
-                        inspect_output = execute_docker_command_via_ssh(
-                            server_config,
-                            f"inspect {image_tag} --format '{{{{.Architecture}}}}|{{{{.Os}}}}|{{{{.Variant}}}}'",
-                            check_exit_status=False
-                        )
-                        if inspect_output:
-                            parts = inspect_output.strip().split('|')
-                            arch = parts[0].lower() if len(parts) > 0 else ''
-                            os_type = (parts[1].lower() if len(parts) > 1 else 'linux')
-                            variant = (parts[2].lower() if len(parts) > 2 else '')
-                            
-                            if arch:
-                                # Normalize to Docker platform format
-                                if 'arm64' in arch or 'aarch64' in arch:
-                                    platform = f'{os_type}/arm64'
-                                elif 'amd64' in arch or 'x86_64' in arch:
-                                    platform = f'{os_type}/amd64'
-                                elif 'arm' in arch:
-                                    if 'v7' in variant or 'v6' in variant:
-                                        platform = f'{os_type}/arm/v7'
-                                    else:
-                                        platform = f'{os_type}/arm64'
-                                else:
-                                    platform = f'{os_type}/{arch}'
-                                
-                                app.logger.info(f"Detected image platform from inspect format (remote): {platform}")
-                                return platform
-                        
-                        return None
-                    except Exception as e:
-                        app.logger.debug(f"Could not get image platform via docker inspect: {e}")
-                        return None
-            except Exception as e:
-                app.logger.warning("Could not determine image platform: %s", _safe_error_message(e))
-                return None
-        
-        def _check_emulation_support(self, server_config):
-            """Check if target server supports cross-architecture emulation (QEMU/binfmt_misc)
-            
-            Returns:
-                dict: {
-                    'supported': bool,
-                    'qemu_available': bool,
-                    'binfmt_misc_available': bool,
-                    'message': str
-                }
-            """
-            try:
-                is_local = server_config is None or server_config.get('id') == 'local'
-                
-                qemu_available = False
-                binfmt_misc_available = False
-                
-                if is_local:
-                    # Local server - check directly
-                    import os
-                    # Check for binfmt_misc
-                    binfmt_misc_path = '/proc/sys/fs/binfmt_misc'
-                    if os.path.exists(binfmt_misc_path):
-                        try:
-                            entries = os.listdir(binfmt_misc_path)
-                            binfmt_misc_available = len(entries) > 0
-                            # Check for qemu entries
-                            qemu_available = any('qemu' in entry.lower() for entry in entries)
-                        except:
-                            pass
-                    
-                    # Check for qemu-x86_64-static
-                    import shutil
-                    if shutil.which('qemu-x86_64-static'):
-                        qemu_available = True
-                else:
-                    # Remote server - check via SSH
-                    app.logger.info(f"Checking emulation support on remote server {server_config.get('hostname')}...")
-                    
-                    # Check binfmt_misc
-                    try:
-                        binfmt_check = execute_command_via_ssh(
-                            server_config,
-                            "ls -1 /proc/sys/fs/binfmt_misc/",
-                            check_exit_status=False
-                        )
-                        app.logger.debug(f"binfmt_misc check output: {binfmt_check}")
-                        if any('qemu' in line.lower() for line in (binfmt_check or '').splitlines()):
-                            binfmt_misc_available = True
-                            qemu_available = True
-                            app.logger.info("OK binfmt_misc with QEMU found on remote server")
-                        else:
-                            app.logger.info("ERROR binfmt_misc with QEMU NOT found on remote server")
-                    except Exception as e:
-                        app.logger.warning("Could not check binfmt_misc on remote server: %s", _safe_error_message(e))
-                    
-                    # Check for qemu-x86_64-static
-                    try:
-                        qemu_check = execute_command_via_ssh(
-                            server_config,
-                            "which qemu-x86_64-static",
-                            check_exit_status=False
-                        )
-                        app.logger.debug(f"qemu-x86_64-static check output: {qemu_check}")
-                        if (qemu_check or '').strip():
-                            qemu_available = True
-                            app.logger.info("OK qemu-x86_64-static found on remote server")
-                        else:
-                            app.logger.info("ERROR qemu-x86_64-static NOT found on remote server")
-                    except Exception as e:
-                        app.logger.warning("Could not check qemu-x86_64-static on remote server: %s", _safe_error_message(e))
-                
-                supported = qemu_available or binfmt_misc_available
-                
-                message = ""
-                if supported:
-                    if qemu_available and binfmt_misc_available:
-                        message = "QEMU emulation is available (binfmt_misc + qemu-x86_64-static)"
-                    elif qemu_available:
-                        message = "QEMU emulation is available (qemu-x86_64-static found)"
-                    else:
-                        message = "QEMU emulation is available (binfmt_misc found)"
-                else:
-                    message = "QEMU emulation is NOT available. Cross-architecture containers will fail with 'exec format error'."
-                
-                return {
-                    'supported': supported,
-                    'qemu_available': qemu_available,
-                    'binfmt_misc_available': binfmt_misc_available,
-                    'message': message
-                }
-            except Exception as e:
-                app.logger.warning("Could not check emulation support: %s", _safe_error_message(e))
-                return {
-                    'supported': False,
-                    'qemu_available': False,
-                    'binfmt_misc_available': False,
-                    'message': f"Could not check emulation support: {_redact_sensitive_text(e)}"
-                }
-        
+            output = execute_docker_command_via_ssh(
+                server_config, shlex.join(["image", "inspect", "--format", "{{json .}}", image_tag])
+            )
+            attrs = json.loads(output)
+            if not isinstance(attrs, dict):
+                raise RuntimeError("Could not verify image platform.")
+            os_name, arch = attrs.get("Os"), attrs.get("Architecture")
+            variant = attrs.get("Variant") or ""
+            if (not all(isinstance(v, str) and re.fullmatch(r"[a-z0-9]+", v) for v in (os_name, arch))
+                    or not isinstance(variant, str)
+                    or (variant and not re.fullmatch(r"[a-z0-9]+", variant))):
+                raise RuntimeError("Could not verify image platform.")
+            return "/".join([os_name, arch] + ([variant] if variant else []))
+
+        def _check_emulation_support(self, server_config, image_platform):
+            # A random QEMU binary or unrelated binfmt handler is not evidence
+            # that Docker can run this architecture in a container.
+            parts = image_platform.split("/")
+            handler = {
+                "amd64": "qemu-x86_64", "arm64": "qemu-aarch64",
+                "arm": "qemu-arm", "386": "qemu-i386", "ppc64le": "qemu-ppc64le",
+                "s390x": "qemu-s390x", "riscv64": "qemu-riscv64",
+            }.get(parts[1])
+            if parts[0] != "linux" or not handler:
+                return False
+            root = "/proc/sys/fs/binfmt_misc/"
+            status = execute_command_via_ssh(server_config, "cat " + root + "status")
+            if not isinstance(status, str) or status.strip() != "enabled":
+                return False
+            entry = execute_command_via_ssh(server_config, "cat " + root + handler)
+            if not isinstance(entry, str):
+                raise RuntimeError("Could not verify target emulation.")
+            lines = entry.splitlines()
+            return bool(lines and lines[0].strip() == "enabled"
+                        and any(line.startswith("flags:") and "F" in line.split(":", 1)[1] for line in lines))
+
         def _validate_architecture_compatibility(self, server_config, image_tag, image_platform=None):
-            """Validate architecture compatibility between image and target server
-            
-            This function:
-            1. Detects target server architecture
-            2. Detects image platform (if not provided)
-            3. Determines if --platform flag is needed
-            4. Returns recommended platform flag value
-            
-            Args:
-                server_config: Target server configuration (None for local)
-                image_tag: Docker image tag to check
-                image_platform: Optional pre-detected image platform (if None, will be detected)
-                
-            Returns:
-                dict: {
-                    'target_arch': str,  # Target server architecture (e.g., 'linux/arm64')
-                    'image_platform': str,  # Image platform (e.g., 'linux/amd64')
-                    'platform_flag': str or None,  # Recommended --platform flag value
-                    'compatible': bool,  # True if architectures match
-                    'needs_emulation': bool  # True if emulation will be needed
-                }
-            """
-            try:
-                # Get target server architecture
-                target_arch = self._get_server_architecture(server_config)
-                if not target_arch:
-                    app.logger.warning("Could not determine target server architecture")
-                    target_arch = 'linux/amd64'  # Default fallback
-                
-                # Get image platform if not provided
-                if not image_platform:
-                    image_platform = self._get_image_platform(server_config, image_tag)
-                
-                if not image_platform:
-                    app.logger.warning(f"Could not determine image platform for {image_tag}, assuming target architecture")
-                    image_platform = target_arch
-                
-                # Normalize platform strings for comparison
-                def normalize_platform(platform_str):
-                    """Normalize platform string for comparison"""
-                    if not platform_str:
-                        return None
-                    # Remove variant if present (e.g., 'linux/arm/v7' -> 'linux/arm')
-                    parts = platform_str.split('/')
-                    if len(parts) >= 2:
-                        # Keep os and arch, ignore variant
-                        return f"{parts[0]}/{parts[1]}"
-                    return platform_str
-                
-                target_normalized = normalize_platform(target_arch)
-                image_normalized = normalize_platform(image_platform)
-                
-                # Check if architectures match
-                compatible = (target_normalized == image_normalized)
-                needs_emulation = not compatible
-                
-                # If emulation is needed, check if it's available
-                emulation_support = None
-                if needs_emulation:
-                    app.logger.info(f"SEARCH Checking emulation support for cross-architecture migration (image: {image_platform}, target: {target_arch})...")
-                    emulation_support = self._check_emulation_support(server_config)
-                    app.logger.info(
-                        f"Emulation check results: supported={emulation_support.get('supported')}, "
-                        f"qemu={emulation_support.get('qemu_available')}, "
-                        f"binfmt_misc={emulation_support.get('binfmt_misc_available')}, "
-                        f"message={emulation_support.get('message')}"
-                    )
-                    if not emulation_support.get('supported'):
-                        app.logger.error(
-                            f"ERROR CRITICAL: Cross-architecture migration requires emulation, but it's NOT available on target server. "
-                            f"Image platform: {image_platform}, Target server: {target_arch}. "
-                            f"Message: {emulation_support.get('message')}"
-                        )
-                
-                # Determine platform flag value
-                # ALWAYS use image platform for --platform flag
-                # This ensures Docker uses the correct architecture (or attempts emulation)
-                platform_flag = image_platform if image_platform else None
-                
-                # Determine if migration is possible
-                # Migration is possible if:
-                # 1. Architectures are compatible (no emulation needed), OR
-                # 2. Emulation is needed AND emulation is supported
-                if compatible:
-                    migration_possible = True
-                elif needs_emulation:
-                    if emulation_support and emulation_support.get('supported'):
-                        migration_possible = True
-                    else:
-                        migration_possible = False
-                else:
-                    # Should not happen, but default to True for safety
-                    migration_possible = True
-                
-                result = {
-                    'target_arch': target_arch,
-                    'image_platform': image_platform,
-                    'platform_flag': platform_flag,
-                    'compatible': compatible,
-                    'needs_emulation': needs_emulation,
-                    'emulation_supported': emulation_support.get('supported') if emulation_support else (True if not needs_emulation else False),
-                    'emulation_message': emulation_support.get('message') if emulation_support else None,
-                    'migration_possible': migration_possible
-                }
-                
-                app.logger.info(
-                    f"Migration possibility calculation: "
-                    f"compatible={compatible}, "
-                    f"needs_emulation={needs_emulation}, "
-                    f"emulation_support={emulation_support is not None}, "
-                    f"emulation_supported={result.get('emulation_supported')}, "
-                    f"migration_possible={migration_possible}"
-                )
-                
-                # Log detailed information
-                if compatible:
-                    app.logger.info(f"Architecture compatibility: OK Image ({image_platform}) matches target server ({target_arch})")
-                else:
-                    if emulation_support and emulation_support.get('supported'):
-                        app.logger.warning(
-                            f"Architecture mismatch: ERROR Image ({image_platform}) does not match target server ({target_arch}). "
-                            f"Will use --platform {image_platform} with emulation. {emulation_support.get('message')}"
-                        )
-                    else:
-                        app.logger.error(
-                            f"ERROR Architecture mismatch: ERROR Image ({image_platform}) does not match target server ({target_arch}). "
-                            f"Emulation is NOT available: {emulation_support.get('message') if emulation_support else 'unknown'}. "
-                            f"Migration will FAIL with 'exec format error'!"
-                        )
-                
-                return result
-                
-            except Exception as e:
-                app.logger.error("Error validating architecture compatibility: %s", _safe_error_message(e))
-                # Return safe defaults
-                return {
-                    'target_arch': 'linux/amd64',
-                    'image_platform': 'linux/amd64',
-                    'platform_flag': None,
-                    'compatible': True,
-                    'needs_emulation': False
-                }
-        
+            target = self._get_server_architecture(server_config)
+            platform = image_platform or self._get_image_platform(server_config, image_tag)
+            if not isinstance(platform, str) or not re.fullmatch(r"[a-z0-9]+/[a-z0-9]+(?:/[a-z0-9]+)?", platform):
+                raise RuntimeError("Could not verify image platform.")
+            image_os, image_arch, *_ = platform.split("/")
+            target_os, target_cpu = target.split("/")
+            same_os = image_os == target_os
+            # Do not silently assume compatibility between ARM variants.
+            # Docker version reports no variant; arm/v6/v7 need manual verification.
+            variant_unknown = image_arch == target_cpu == "arm"
+            compatible = same_os and image_arch == target_cpu and not variant_unknown
+            needs_emulation = same_os and image_arch != target_cpu
+            emulation = needs_emulation and target_os == "linux" and self._check_emulation_support(server_config, platform)
+            return {
+                "target_arch": target, "image_platform": platform,
+                "platform_flag": platform, "compatible": compatible,
+                "needs_emulation": needs_emulation, "emulation_supported": bool(emulation),
+                "migration_possible": compatible or bool(emulation),
+            }
+
         def _check_port_availability(self, server_config, port_mapping):
-            """Check if ports are available on target server"""
+            """Conservative conflict check; transport and parsing errors are fatal."""
             if not port_mapping:
                 return []
-            
-            # Check if this is local server
-            is_local = server_config is None or server_config.get('id') == 'local'
-            
-            conflicts = []
-            try:
-                # Get list of used ports on target server using multiple methods
-                used_ports = set()
-                
-                # Method 1: Check docker ps output for port mappings
-                try:
-                    if is_local:
-                        # Local server - use Docker client directly
-                        import docker
-                        client = docker.from_env()
-                        containers = client.containers.list(all=True)
-                        import re
-                        for container in containers:
-                            ports = container.attrs.get('NetworkSettings', {}).get('Ports', {})
-                            for container_port, host_bindings in ports.items():
-                                if host_bindings:
-                                    for binding in host_bindings:
-                                        host_port = binding.get('HostPort', '')
-                                        if host_port:
-                                            used_ports.add(host_port)
-                    else:
-                        # Remote server - check via SSH
-                        ps_output = execute_docker_command_via_ssh(server_config, "ps --format '{{.Ports}}'", check_exit_status=False)
-                        if ps_output:
-                            import re
-                            # Parse formats like:
-                            # "0.0.0.0:61208->61208/tcp"
-                            # "::61208->61208/tcp"
-                            # "0.0.0.0:61208->61208/tcp, 0.0.0.0:61209->61209/tcp"
-                            for line in ps_output.strip().split('\n'):
-                                if line.strip():
-                                    # Match host ports (before ->)
-                                    port_matches = re.findall(r':(\d+)->', line)
-                                    for port in port_matches:
-                                        used_ports.add(port)
-                except Exception as e:
-                    app.logger.debug(f"Could not check ports via docker ps: {e}")
-                
-                # Method 2: Check system ports using netstat or ss (more reliable)
-                try:
-                    if is_local:
-                        # Local server - use socket to check ports
-                        import socket
-                        for container_port, host_port in port_mapping.items():
-                            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                            sock.settimeout(1)
-                            result = sock.connect_ex(('127.0.0.1', int(host_port)))
-                            sock.close()
-                            if result == 0:
-                                conflicts.append(str(host_port))
-                    else:
-                        # Remote server - parse socket-listener output locally.
-                        port_output = execute_command_via_ssh(
-                            server_config,
-                            "ss -tln",
-                            check_exit_status=False,
-                        )
-                        if not (port_output or '').strip():
-                            port_output = execute_command_via_ssh(
-                                server_config,
-                                "netstat -tln",
-                                check_exit_status=False,
-                            )
-                        for line in (port_output or '').splitlines():
-                            for port in re.findall(r':(\d+)\b', line):
-                                used_ports.add(port)
-                        
-                        # Check if any of our ports are in use
-                        for container_port, host_port in port_mapping.items():
-                            if str(host_port) in used_ports:
-                                conflicts.append(str(host_port))
-                except Exception as e:
-                    app.logger.debug(f"Could not check ports via netstat/ss: {e}")
-                        
-            except Exception as e:
-                app.logger.warning("Could not check port availability: %s", _safe_error_message(e))
-                # Don't fail on port check errors - let Docker handle it
-            
-            return conflicts
-        
+            requested = set()
+            for port in port_mapping.values():
+                if not re.fullmatch(r"[0-9]{1,5}", str(port)) or not 0 <= int(port) <= 65535:
+                    raise ValueError("Invalid target host port.")
+                if int(port) != 0:  # Docker chooses an ephemeral published port.
+                    requested.add(int(port))
+            if not requested:
+                return []
+            used = set()
+            output = execute_docker_command_via_ssh(server_config, "ps --format '{{json .Ports}}'")
+            if not isinstance(output, str):
+                raise RuntimeError("Could not verify Docker port inventory.")
+            for line in output.splitlines():
+                ports = json.loads(line)
+                if not isinstance(ports, str):
+                    raise RuntimeError("Invalid Docker port inventory.")
+                for binding in ports.split(","):
+                    if "->" not in binding:
+                        continue
+                    match = re.search(r":([0-9]+)(?:-([0-9]+))?->", binding)
+                    if not match:
+                        raise RuntimeError("Invalid Docker published port binding.")
+                    start, end = int(match[1]), int(match[2] or match[1])
+                    if not 1 <= start <= end <= 65535:
+                        raise RuntimeError("Invalid Docker published port range.")
+                    used.update(port for port in requested if start <= port <= end)
+            if server_config is None or server_config.get("id") == "local":
+                import socket
+                import errno
+                families = [(socket.AF_INET, "0.0.0.0")]
+                if socket.has_ipv6:
+                    families.append((socket.AF_INET6, "::"))
+                for port in requested - used:
+                    for family, address in families:
+                        try:
+                            with socket.socket(family, socket.SOCK_STREAM) as sock:
+                                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                                if family == socket.AF_INET6:
+                                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                                sock.bind((address, port))
+                        except OSError as exc:
+                            if family == socket.AF_INET6 and exc.errno in (errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT, errno.EADDRNOTAVAIL):
+                                continue
+                            if exc.errno not in (errno.EADDRINUSE, errno.EACCES) and getattr(exc, "winerror", None) not in (10013, 10048):
+                                raise
+                            used.add(port)
+                            break
+            else:
+                output = execute_command_via_ssh(server_config, "ss -H -lntu")
+                if not isinstance(output, str):
+                    raise RuntimeError("Could not verify target socket inventory.")
+                for line in output.splitlines():
+                    fields = line.split()
+                    if len(fields) < 6 or fields[0] not in ("tcp", "udp"):
+                        raise RuntimeError("Invalid target socket inventory.")
+                    port = fields[4].rsplit(":", 1)[-1]
+                    if not port.isdecimal():
+                        raise RuntimeError("Invalid target socket port.")
+                    used.add(int(port))
+            return [str(port) for port in sorted(requested & used)]
+
         def _build_docker_run_command(self, config, container_name, image_tag, target_arch=None, source_arch=None, *, create_only=False):
             """Build docker run command from configuration"""
             import shlex
