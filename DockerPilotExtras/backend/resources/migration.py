@@ -52,6 +52,33 @@ def _validate_copy_system_paths(host_config):
             raise ValueError("Custom ReadonlyPaths require manual deployment.")
 
 
+def _check_target_disk_space(target_server, file_size, execute_command, logger):
+    """Reject known insufficient capacity; preserve best-effort probe failures."""
+    try:
+        output = execute_command(target_server, "df -Pm /tmp")
+        lines = [line for line in (output or "").splitlines() if line.strip()]
+        fields = lines[-1].split() if lines else []
+        if len(fields) < 4:
+            raise ValueError("Unexpected df output")
+        available_mb = int(fields[3])
+        if available_mb < 0:
+            raise ValueError("Negative available space")
+    except Exception as exc:
+        logger.warning("Could not check disk space: %s; continuing anyway",
+                       _safe_error_message(exc))
+        return
+
+    # Round up the 20% safety margin using integer arithmetic.
+    denominator = 5 * 1024 * 1024
+    required_mb = (file_size * 6 + denominator - 1) // denominator
+    logger.info("Available disk space on target server /tmp: %d MB", available_mb)
+    if available_mb < required_mb:
+        raise RuntimeError(
+            f"Insufficient disk space on target server. Required: {required_mb} MB, "
+            f"Available: {available_mb} MB"
+        )
+
+
 def _classify_container_start_error(value, source_arch=None, target_arch=None):
     """Keep actionable Docker errors without returning raw command output."""
     safe_text = _redact_sensitive_text(value)
@@ -820,28 +847,15 @@ def create_migration_resource(
                         file_size_mb = file_size / (1024*1024)
                         app.logger.info(f"Uploading image file {image_export_path.name} ({file_size_mb:.2f} MB) to {remote_tar_path}")
                         
-                        # Check available disk space on target server before transfer
+                        # Check available disk space before any remote write.
                         try:
-                            df_output = execute_command_via_ssh(target_server, "df -Pm /tmp")
-                            df_lines = [line for line in (df_output or '').splitlines() if line.strip()]
-                            df_fields = df_lines[-1].split() if df_lines else []
-                            if len(df_fields) < 4:
-                                raise ValueError("Unexpected df output")
-                            available_space_mb = int(df_fields[3])
-                            app.logger.info(f"Available disk space on target server /tmp: {available_space_mb} MB")
-                            
-                            # Add 20% buffer for safety
-                            required_space_mb = int(file_size_mb * 1.2)
-                            if available_space_mb < required_space_mb:
-                                raise Exception(f"Insufficient disk space on target server. Required: {required_space_mb} MB, Available: {available_space_mb} MB")
-                        except ValueError:
-                            app.logger.warning("Could not parse available disk space, continuing anyway...")
-                        except Exception as e:
-                            app.logger.warning(
-                                "Could not check disk space: %s; continuing anyway",
-                                _safe_error_message(e),
+                            _check_target_disk_space(
+                                target_server, file_size, execute_command_via_ssh, app.logger
                             )
-                        
+                        except Exception:
+                            ssh.close()
+                            raise
+
                         # Check write permissions in /tmp
                         try:
                             test_path = f"{remote_tar_path}.test"
