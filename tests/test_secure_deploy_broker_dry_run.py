@@ -26,6 +26,27 @@ PASS_SPEC = ROOT / "tests" / "fixtures" / "secure_deploy" / "pass" / "minimal_pr
 TOTP_SECRET = "JBSWY3DPEHPK3PXP"
 
 
+@pytest.fixture(autouse=True)
+def secure_fixture_paths(tmp_path, monkeypatch):
+    """Use private copies with explicit modes, independent of checkout umask."""
+    directory = tmp_path / "secure-fixtures"
+    directory.mkdir(mode=0o700)
+    directory.chmod(0o700)
+    for name, mode in (("FAKE_DG", 0o700), ("POLICY", 0o600)):
+        source = globals()[name]
+        target = directory / source.name
+        target.write_bytes(source.read_bytes())
+        target.chmod(mode)
+        monkeypatch.setitem(globals(), name, target)
+
+
+def test_secure_fixture_permissions():
+    assert FAKE_DG.stat().st_mode & 0o777 == 0o700
+    assert POLICY.stat().st_mode & 0o777 == 0o600
+    assert FAKE_DG.parent == POLICY.parent
+    assert FAKE_DG.parent.stat().st_mode & 0o777 == 0o700
+
+
 def _prefer_local_paths() -> None:
     for path in (ROOT / "DockerPilotExtras", ROOT / "src"):
         text = str(path)
