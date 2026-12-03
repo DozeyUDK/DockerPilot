@@ -71,10 +71,14 @@ def test_invalid_inventory_fails_closed(migration, inventory):
     shell.assert_not_called()
 
 
-def test_copy_specific_volume_keeps_existing_behavior(migration):
+def test_copy_specific_volume_checks_generated_destination(migration):
     resource, docker, shell = migration
-    resource._check_migration_mount_targets(None, [volume("data-volume", copy_target_volume="dockerpilot-copy-123")])
-    docker.assert_not_called()
+    mount = volume("data-volume", copy_target_volume="dockerpilot-copy-123")
+    docker.return_value = "data-volume"
+    resource._check_migration_mount_targets(None, [mount])
+    docker.return_value = "dockerpilot-copy-123"
+    with pytest.raises(RuntimeError, match="Target volume already exists"):
+        resource._check_migration_mount_targets(None, [mount])
     shell.assert_not_called()
 
 

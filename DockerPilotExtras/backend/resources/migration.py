@@ -2084,10 +2084,8 @@ def create_migration_resource(
             binds = set()
             for mount in mounts:
                 if mount["type"].strip() == "volume":
-                    # Copy to Host already uses operation-specific volume names.
-                    if mount.get("copy_target_volume"):
-                        continue
-                    name = (mount.get("name") or mount.get("source") or "").strip()
+                    # Operation-specific copy names must also be absent.
+                    name = (mount.get("copy_target_volume") or mount.get("name") or mount.get("source") or "").strip()
                     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]+", name):
                         raise ValueError("Invalid target volume name.")
                     volumes.add(name)
@@ -2168,7 +2166,7 @@ def create_migration_resource(
                 raise RuntimeError("Invalid remote archive SHA-256 response.")
             return match.group(1)
 
-        def _mount_archive_manifest(self, path, check_cancel):
+        def _mount_archive_manifest(self, path, check_cancel, *, restore_scope=None):
             """Compare filesystem semantics, not TAR ordering or header encoding."""
             def member_path(name):
                 if not name or name.startswith("/") or ".." in name.split("/"):
@@ -2185,6 +2183,22 @@ def create_migration_resource(
                     if name in entries or name in links:
                         raise RuntimeError("Duplicate mount archive member.")
                     metadata = (member.mode & 0o7777, member.uid, member.gid)
+                    if restore_scope is not None:
+                        # Conservative subset shared by source and target TAR.
+                        if (member.pax_headers or member.issparse()
+                                or member.type not in (
+                                    tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE,
+                                    tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE
+                                )):
+                            raise RuntimeError("Unsupported mount archive entry for safe restore.")
+                        if member.size < 0 or (not member.isreg() and member.size != 0):
+                            raise RuntimeError("Invalid mount archive entry size.")
+                        if member.isreg() and member.mode & 0o6000:
+                            raise RuntimeError("Set-ID files require manual mount restore.")
+                        if member.issym():
+                            target = member.linkname
+                            if not target or target.startswith("/") or ".." in target.split("/"):
+                                raise RuntimeError("Unsafe mount archive symlink target.")
                     if member.isreg():
                         digest = hashlib.sha256()
                         payload = archive.extractfile(member)
@@ -2200,7 +2214,10 @@ def create_migration_resource(
                     elif member.issym():
                         entries[name] = ("symlink", metadata, member.linkname)
                     elif member.islnk():
-                        links[name] = member_path(member.linkname)
+                        target = member_path(member.linkname)
+                        if restore_scope is not None and target not in entries and target not in links:
+                            raise RuntimeError("Mount archive hardlink must refer to an earlier entry.")
+                        links[name] = target
                     elif member.isfifo():
                         entries[name] = ("fifo", metadata)
                     elif member.ischr() or member.isblk():
@@ -2241,7 +2258,59 @@ def create_migration_resource(
                 record = entries[root] + (paths,)
                 for name in paths:
                     entries[name] = record
+            if restore_scope is not None:
+                self._validate_mount_restore_scope(entries, restore_scope, check_cancel)
             return entries
+
+        def _validate_mount_restore_scope(self, entries, scope, check_cancel):
+            if scope != ".":
+                # A file bind is restored inside its parent. Never replay
+                # siblings, links, special files or parent metadata.
+                if (not scope or "/" in scope or scope == ".."
+                        or set(entries) != {scope} or entries[scope][0] != "file"):
+                    raise RuntimeError("Single-file bind archive exceeds its restore scope.")
+                return
+            if "." not in entries or entries["."][0] != "dir":
+                raise RuntimeError("Directory mount archive must contain a directory root.")
+            for name in entries:
+                check_cancel()
+                parent = posixpath.dirname(name)
+                while parent and parent != ".":
+                    if parent not in entries or entries[parent][0] != "dir":
+                        raise RuntimeError("Mount archive contains an unsafe or missing parent directory.")
+                    parent = posixpath.dirname(parent)
+
+        def _mount_restore_command(self, mount_type, target_source, bind_kind, archive_path):
+            if mount_type == "volume":
+                options = ["type=volume", f"source={target_source}", "target=/to", "volume-nocopy"]
+                prefix = "docker volume create " + shlex.quote(target_source) + " >/dev/null && "
+            else:
+                parent = posixpath.dirname(target_source) or "/"
+                if bind_kind == "file" and parent == "/":
+                    raise RuntimeError("Root-level file bind restore requires manual deployment.")
+                host_path = parent if bind_kind == "file" else target_source
+                options = ["type=bind", f"source={host_path}", "target=/to"]
+                prefix = "mkdir -p -- " + shlex.quote(parent) + " && "
+                if bind_kind != "file":
+                    prefix += "mkdir -- " + shlex.quote(target_source) + " && "
+            if mount_type == "bind" and bind_kind == "file":
+                path = shlex.quote("./" + posixpath.basename(target_source))
+                guard = f"test ! -e {path} && test ! -L {path} && "
+                script = "cd /to && " + guard + "tar -xpf - -k"
+            else:
+                guard = (
+                    'for item in .[!.]* ..?* *; do '
+                    '[ ! -e "$item" ] && [ ! -L "$item" ] || exit 1; done; '
+                )
+                script = "cd /to || exit 1; " + guard + "tar -xpf - -k"
+            buffer = io.StringIO()
+            csv.writer(buffer, lineterminator="").writerow(options)
+            command = shlex.join([
+                "docker", "run", "--rm", "-i", "--network", "none", "--read-only",
+                "--cap-drop", "MKNOD", "--security-opt", "no-new-privileges",
+                "--mount", buffer.getvalue(), "alpine", "sh", "-c", script,
+            ])
+            return prefix + command + " < " + shlex.quote(archive_path)
 
         def _verify_restored_mount(self, target, mount_type, target_source, bind_kind,
                                    source_manifest, check_cancel):
@@ -2379,6 +2448,23 @@ def create_migration_resource(
                 summary['total_skipped'] = len(summary['skipped'])
                 return summary
     
+            # Fail closed if distinct source volumes would be collapsed into a
+            # single destination (including a generated Copy to Host volume).
+            # This must happen before any archive or target mutation.
+            volume_sources_by_target = {}
+            for item in transferable:
+                if (item.get("type") or "").strip() != "volume":
+                    continue
+                source_name = ((item.get("name") or "").strip()
+                               or (item.get("source") or "").strip())
+                target_name = ((item.get("copy_target_volume") or "").strip()
+                               or source_name)
+                previous = volume_sources_by_target.setdefault(target_name, source_name)
+                if previous != source_name:
+                    raise ValueError(
+                        "Different source volumes must not share a target volume."
+                    )
+
             # Preflight every destination before creating any mount archive.
             check_cancel()
             self._check_migration_mount_targets(target_server, transferable)
@@ -2390,6 +2476,8 @@ def create_migration_resource(
             for name in sorted(source_volumes):
                 check_cancel()
                 self._require_source_volume(source_server, name)
+            # Key by effective destination, not just source volume name.
+            # Generated Copy to Host names need deduplication too.
             restored_volumes = set()
 
             total = len(transferable)
@@ -2406,7 +2494,8 @@ def create_migration_resource(
     
                 # The same named volume may be mounted more than once.
                 # Transfer its contents only once, while preserving summary entries.
-                if mount_type == "volume" and not mount.get("copy_target_volume") and effective_volume in restored_volumes:
+                target_volume = (mount.get("copy_target_volume") or effective_volume)
+                if mount_type == "volume" and target_volume in restored_volumes:
                     summary["migrated"].append({
                         "type": mount_type, "source": mount_source, "name": mount_name,
                         "effective_volume": effective_volume, "destination": destination,
@@ -2478,7 +2567,7 @@ def create_migration_resource(
                             "tar -cpf \"$archive\" -C \"$src\" . && "
                             "echo '__MOUNT_KIND__:dir'; "
                             "elif [ -f \"$src\" ]; then "
-                            "tar -cpf \"$archive\" -C \"$(dirname \"$src\")\" \"$(basename \"$src\")\" && "
+                            "tar -cpf \"$archive\" -C \"$(dirname \"$src\")\" \"./$(basename \"$src\")\" && "
                             "echo '__MOUNT_KIND__:file'; "
                             "else "
                             "echo \"Bind source path not found: $src\" >&2; exit 1; "
@@ -2541,7 +2630,16 @@ def create_migration_resource(
                     if self._archive_sha256(None, local_archive_path, check_cancel) != expected_sha256:
                         raise RuntimeError("Mount archive SHA-256 mismatch after download.")
 
-                    source_manifest = self._mount_archive_manifest(local_archive_path, check_cancel)
+                    restore_scope = (
+                        posixpath.basename(mount_source)
+                        if mount_type == "bind" and bind_kind == "file" else "."
+                    )
+                    if (mount_type == "bind" and bind_kind == "file"
+                            and posixpath.dirname(mount_source) == "/"):
+                        raise RuntimeError("Root-level file bind restore requires manual deployment.")
+                    source_manifest = self._mount_archive_manifest(
+                        local_archive_path, check_cancel, restore_scope=restore_scope,
+                    )
 
                     # 3) Place archive on target (upload if remote)
                     if target_server is None:
@@ -2589,33 +2687,13 @@ def create_migration_resource(
                                           else (mount.get("copy_target_volume") or effective_volume))
                     if recovery is not None:
                         recovery.record(mount_type, recovery_reference, "attempted")
-                    if mount_type == 'bind':
-                        target_source = mount_source
-                        if bind_kind == 'file':
-                            restore_host_path = posixpath.dirname(target_source) or '/'
-                        else:
-                            restore_host_path = target_source
-                        restore_host_q = shlex.quote(restore_host_path)
-                        archive_q = shlex.quote(target_archive_path)
-                        # Restore bind mounts through docker to avoid direct host FS permission issues
-                        # (docker daemon can create/access host path as needed).
-                        restore_cmd = (
-                            "docker run --rm -i "
-                            f"-v {restore_host_q}:/to "
-                            f"alpine sh -c 'cd /to && tar -xpf -' < {archive_q}"
-                        )
-                        execute_shell_script_via_ssh(target_server, restore_cmd)
-                    else:
-                        vol_q = shlex.quote(mount.get("copy_target_volume") or effective_volume)
-                        archive_q = shlex.quote(target_archive_path)
-                        restore_cmd = (
-                            f"docker volume create {vol_q} >/dev/null && "
-                            "docker run --rm -i "
-                            f"-v {vol_q}:/to "
-                            f"alpine sh -c 'cd /to && tar -xpf -' < {archive_q}"
-                        )
-                        execute_shell_script_via_ssh(target_server, restore_cmd)
-    
+                    restore_cmd = self._mount_restore_command(
+                        mount_type, recovery_reference,
+                        bind_kind if mount_type == "bind" else None,
+                        target_archive_path,
+                    )
+                    execute_shell_script_via_ssh(target_server, restore_cmd)
+
                     if recovery is not None:
                         recovery.record(mount_type, recovery_reference, "restored")
                     update_progress('migrating_data', 89, f"[{idx}/{total}] Verifying restored mount...")
@@ -2628,8 +2706,8 @@ def create_migration_resource(
                     if recovery is not None:
                         recovery.record(mount_type, recovery_reference, "verified")
 
-                    if mount_type == "volume" and not mount.get("copy_target_volume"):
-                        restored_volumes.add(effective_volume)
+                    if mount_type == "volume":
+                        restored_volumes.add(target_volume)
 
                     app.logger.info(
                         f"Data migration succeeded for mount {idx}/{total}: "
