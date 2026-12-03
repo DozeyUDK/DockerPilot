@@ -269,3 +269,34 @@ def test_real_unsafe_tar_is_blocked_before_target_upload(migration):
     resource._verify_restored_mount.assert_not_called()
     assert shell.call_count == 1
     assert not archives
+
+
+def test_copy_repeated_target_volume_restored_only_once(migration):
+    resource, _, shell, _, archives = migration
+    mounts = [
+        {**volume("source-volume"), "copy_target_volume": "dockerpilot-copy-123"},
+        {**volume("source-volume"), "copy_target_volume": "dockerpilot-copy-123",
+         "destination": "/second"},
+    ]
+    result = run(resource, mounts=mounts)
+    assert result["total_migrated"] == 2
+    assert len(result["migrated"]) == 2
+    assert result["migrated"][1]["archive_size_bytes"] == 0
+    assert sum("tar -xpf" in call.args[1] for call in shell.call_args_list) == 1
+    resource._verify_restored_mount.assert_called_once()
+    assert not archives
+
+
+def test_distinct_source_volumes_cannot_share_generated_target(migration):
+    resource, docker, shell, _, archives = migration
+    mounts = [
+        {**volume("source-first"), "copy_target_volume": "dockerpilot-copy-123"},
+        {**volume("source-second"), "copy_target_volume": "dockerpilot-copy-123",
+         "destination": "/second"},
+    ]
+    with pytest.raises(ValueError, match="Different source volumes"):
+        run(resource, mounts=mounts)
+    docker.assert_not_called()
+    shell.assert_not_called()
+    resource._upload_file_to_server.assert_not_called()
+    assert not archives
