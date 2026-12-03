@@ -2448,6 +2448,23 @@ def create_migration_resource(
                 summary['total_skipped'] = len(summary['skipped'])
                 return summary
     
+            # Fail closed if distinct source volumes would be collapsed into a
+            # single destination (including a generated Copy to Host volume).
+            # This must happen before any archive or target mutation.
+            volume_sources_by_target = {}
+            for item in transferable:
+                if (item.get("type") or "").strip() != "volume":
+                    continue
+                source_name = ((item.get("name") or "").strip()
+                               or (item.get("source") or "").strip())
+                target_name = ((item.get("copy_target_volume") or "").strip()
+                               or source_name)
+                previous = volume_sources_by_target.setdefault(target_name, source_name)
+                if previous != source_name:
+                    raise ValueError(
+                        "Different source volumes must not share a target volume."
+                    )
+
             # Preflight every destination before creating any mount archive.
             check_cancel()
             self._check_migration_mount_targets(target_server, transferable)
@@ -2459,6 +2476,8 @@ def create_migration_resource(
             for name in sorted(source_volumes):
                 check_cancel()
                 self._require_source_volume(source_server, name)
+            # Key by effective destination, not just source volume name.
+            # Generated Copy to Host names need deduplication too.
             restored_volumes = set()
 
             total = len(transferable)
@@ -2475,7 +2494,8 @@ def create_migration_resource(
     
                 # The same named volume may be mounted more than once.
                 # Transfer its contents only once, while preserving summary entries.
-                if mount_type == "volume" and not mount.get("copy_target_volume") and effective_volume in restored_volumes:
+                target_volume = (mount.get("copy_target_volume") or effective_volume)
+                if mount_type == "volume" and target_volume in restored_volumes:
                     summary["migrated"].append({
                         "type": mount_type, "source": mount_source, "name": mount_name,
                         "effective_volume": effective_volume, "destination": destination,
@@ -2686,8 +2706,8 @@ def create_migration_resource(
                     if recovery is not None:
                         recovery.record(mount_type, recovery_reference, "verified")
 
-                    if mount_type == "volume" and not mount.get("copy_target_volume"):
-                        restored_volumes.add(effective_volume)
+                    if mount_type == "volume":
+                        restored_volumes.add(target_volume)
 
                     app.logger.info(
                         f"Data migration succeeded for mount {idx}/{total}: "
